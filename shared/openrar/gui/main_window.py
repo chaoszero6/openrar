@@ -9,9 +9,8 @@ import subprocess
 import tempfile
 from dataclasses import dataclass
 
-from PySide6.QtCore import (QDir, QFile, QFileSystemWatcher, QItemSelectionModel, QMimeData, QModelIndex, QSize, Qt,
-                            QTimer, QUrl)
-from PySide6.QtGui import (QAction, QDrag, QGuiApplication, QKeySequence, QPen, QStandardItem, QStandardItemModel)
+from PySide6.QtCore import (QDir, QFile, QFileSystemWatcher, QItemSelectionModel, QModelIndex, QSize, Qt, QTimer)
+from PySide6.QtGui import (QAction, QGuiApplication, QKeySequence, QPen, QStandardItem, QStandardItemModel)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFileSystemModel,
                                QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QSplitter,
                                QToolBar, QToolButton, QTreeView, QVBoxLayout, QWidget)
@@ -25,7 +24,7 @@ from ..core.model import BadPassword, CorruptArchive, CreateOptions, ExtractOpti
 from ..core.util import IS_WINDOWS, human_size, safe_relpath, same_path, strip_archive_ext
 from ..core.writers import format_from_path
 from ..platform import current
-from . import icons, theme
+from . import dragout, icons, theme
 from .dialogs import AddDialog, ExtractDialog, PasswordDialog
 from .models import ArchiveIndex, FileListModel, Row, list_directory
 from .tasks import DiagnosticsDialog, GuiInteraction, run_task, show_error
@@ -42,11 +41,6 @@ def reveal(path: str):
 
 
 def mouse_button_down() -> bool:
-    """Is a mouse button held right now? Qt only knows the state as of the last event it processed."""
-    if IS_WINDOWS:
-        import ctypes
-        state = ctypes.windll.user32.GetAsyncKeyState
-        return bool((state(0x01) | state(0x02)) & 0x8000)
     return QGuiApplication.mouseButtons() != Qt.NoButton
 
 
@@ -70,6 +64,7 @@ class FileView(QTreeView):
         self.setIconSize(QSize(18, 18))
         self.setContextMenuPolicy(Qt.CustomContextMenu)
         self._drop_row: Row | None = None
+        self.dragging_out = False                # files from the open archive are being dragged
 
     # ---- keyboard
     def keyPressEvent(self, e):
@@ -98,7 +93,7 @@ class FileView(QTreeView):
         return row
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls() and (e.source() is not self or self.win.mode == "fs"):
+        if e.mimeData().hasUrls() and not self.dragging_out:
             e.setDropAction(Qt.CopyAction)
             e.accept()
         else:
@@ -147,19 +142,18 @@ class FileView(QTreeView):
     def startDrag(self, actions):
         if self.win.mode != "archive":
             return super().startDrag(actions)
-        paths = self.win.extract_selection_to_temp()
-        if not paths:
+        self.dragging_out = True
+        try:
+            self.win.drag_out(self)
+        finally:
+            self.dragging_out = False
+            self.setState(QAbstractItemView.NoState)
+
+    def mouseReleaseEvent(self, e):
+        if self.dragging_out:                    # the release belongs to the drag: keep the selection
+            e.accept()
             return
-        if not mouse_button_down():
-            # unpacking took longer than the mouse button was held (or a password was asked)
-            self.win.save_dragged(paths)
-            return
-        md = QMimeData()
-        md.setUrls([QUrl.fromLocalFile(p) for p in paths])
-        drag = QDrag(self)
-        drag.setMimeData(md)
-        drag.setPixmap(icons.icon("folder" if len(paths) > 1 else "archive").pixmap(32, 32))
-        drag.exec(Qt.CopyAction)
+        super().mouseReleaseEvent(e)
 
 
 class FolderTree(QTreeView):
@@ -247,6 +241,7 @@ class MainWindow(QMainWindow):
         self.index: ArchiveIndex | None = None
         self.archive_meta = None
         self.parents: list[NestedParent] = []      # archives around the open one, outermost first
+        self._drag_ready: tuple = (None, [])     # files unpacked for a drag that ended too early (Wayland)
         self.temp_root = tempfile.mkdtemp(prefix="openrar-", dir=self.s["temp_dir"] or None)
         self.watcher = QFileSystemWatcher(self)
         self.watcher.fileChanged.connect(self._viewed_file_changed)
@@ -887,11 +882,25 @@ class MainWindow(QMainWindow):
         if self.open_archive_ui(archive):
             self._add_into_archive(paths)
 
-    def save_dragged(self, paths: list[str]):
-        """The mouse was released before the dragged files were unpacked: ask for the folder instead."""
-        dest = QFileDialog.getExistingDirectory(self, "Save the dragged files to", os.path.dirname(self.archive_path))
-        if dest:
-            run_task(self, "Copying", lambda r, ui: fsops.transfer(paths, os.path.normpath(dest), False, r, ui))
+    def drag_out(self, view):
+        """Drag the selected archive members to another window. Unpacks them when they are dropped."""
+        keys = [r.key for r in self._selected_rows()]
+        if not keys:
+            return
+        if dragout.can_unpack_on_drop():
+            dest = tempfile.mkdtemp(dir=self.temp_root)
+            dragout.drag(view, self._temp_paths(keys, dest),
+                         lambda: [p for p in self._extract_temp(keys, dest) if os.path.exists(p)])
+            return
+        ready = (self.archive_path, _signature(self.archive_path), keys)
+        if self._drag_ready[0] != ready or not all(map(os.path.exists, self._drag_ready[1])):
+            self._drag_ready = (ready, self.extract_selection_to_temp())
+            if not mouse_button_down():
+                if self._drag_ready[1]:
+                    self.statusBar().showMessage("The files are unpacked. Drag them again.", 8000)
+                return
+        if self._drag_ready[1]:
+            dragout.drag(view, self._drag_ready[1])
 
     def cmd_extract(self):
         if self.mode == "archive":
@@ -995,6 +1004,11 @@ class MainWindow(QMainWindow):
             return []
         if opts.password:
             self.archive_password = opts.password
+        if res[1]:
+            DiagnosticsDialog(self, "Extracting", res[1]).exec()
+        return self._temp_paths(names, dest)
+
+    def _temp_paths(self, names: list[str], dest: str) -> list[str]:
         prefix = (self.prefix + "/") if self.prefix else ""
         # same rules as the extraction: characters Windows does not allow in names are replaced
         return [os.path.join(dest, safe_relpath(n[len(prefix):] if n.startswith(prefix) else n)) for n in names]

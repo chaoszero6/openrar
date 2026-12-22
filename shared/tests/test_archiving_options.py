@@ -211,3 +211,16 @@ def test_symlinked_folder_is_not_followed_when_deleting(tmp_path, files):
     os.symlink(outside, files / "folder" / "link")
     ops.create(str(tmp_path / "a.zip"), [str(files / "folder")], CreateOptions(delete_after=True))
     assert (outside / "precious.txt").exists()
+
+
+def test_ppmd_with_data_that_does_not_compress(tmp_path):
+    """pyppmd before 1.3.2 wrote broken archives for about one in twelve such files."""
+    import random
+    for seed in range(30):
+        f = tmp_path / f"{seed}.bin"
+        f.write_bytes(random.Random(seed).randbytes(200_000))
+    out = str(tmp_path / "a.7z")
+    for seed in range(30):                        # one archive each: a solid block would hide which one fails
+        ops.create(out, [str(tmp_path / f"{seed}.bin")], CreateOptions(format="7z", method="PPMd"))
+        assert ops.test(out) == [], seed
+        os.remove(out)

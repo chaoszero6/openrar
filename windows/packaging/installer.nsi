@@ -1,13 +1,13 @@
 ; NSIS 3 script: builds windows\dist\OpenRAR-Setup-<version>.exe from windows\dist\OpenRAR\
 ;   makensis packaging\installer.nsi            (Windows: NSIS 3 from nsis.sourceforge.io)
-;   makensis -DVERSION=1.2.0 packaging/installer.nsi   (Linux: apt install nsis)
+;   makensis -DVERSION=1.2.1 packaging/installer.nsi   (Linux: apt install nsis)
 ; Per-user install (no administrator rights), like the per-user Explorer integration.
 Unicode true
 Target amd64-unicode
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !define VERSION "1.2.0"
+  !define VERSION "1.2.1"
 !endif
 !define APP "OpenRAR"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"

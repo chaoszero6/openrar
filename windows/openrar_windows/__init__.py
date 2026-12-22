@@ -48,6 +48,16 @@ class Platform(_Base):
             return [p, "-Scan", "-ScanType", "3", "-DisableRemediation", "-File"]
         return super().virus_scanner()
 
+    native_drag = True
+
+    def drag_files(self, view, paths, unpack):
+        from PySide6.QtCore import QCoreApplication
+
+        from . import drag
+        drag.release_button(int(view.window().winId()))
+        QCoreApplication.processEvents()
+        drag.drag(paths, unpack)
+
     def config_base(self) -> str:
         return os.environ.get("APPDATA") or os.path.expanduser("~")
 

@@ -52,6 +52,13 @@ class Platform:
         p = shutil.which("clamscan")
         return [p, "-r", "--no-summary"] if p else None
 
+    # ---- drag & drop
+    native_drag = False                          # drag_files() is available
+
+    def drag_files(self, view, paths: list[str], unpack):
+        """Drag files that `unpack` creates when they are dropped (see gui/dragout.py)."""
+        raise NotImplementedError
+
     # ---- settings
     def config_base(self) -> str:
         return os.environ.get("XDG_CONFIG_HOME") or os.path.join(os.path.expanduser("~"), ".config")

@@ -234,28 +234,52 @@ def test_files_from_explorer_open_the_add_dialog(win, monkeypatch, tmp_path):
     assert [os.path.basename(p) for p in seen[0]] == ["a.txt", "b.txt"]
 
 
-def test_drag_out_of_an_archive(win, monkeypatch, tmp_path):
-    from openrar.gui import main_window
+def test_drag_out_unpacks_only_when_dropped(win, monkeypatch):
+    from openrar.gui import dragout
     win.open_archive_ui(str(win.t_dir / "arc.zip"))
     select(win, "a.txt", "folder")
-    dragged = []
+    calls = []
 
-    class FakeDrag:
-        def __init__(self, src): pass
-        def setMimeData(self, md): dragged.extend(u.toLocalFile() for u in md.urls())
-        def setPixmap(self, p): pass
-        def exec(self, action): assert action == Qt.CopyAction
-    monkeypatch.setattr(main_window, "QDrag", FakeDrag)
-    monkeypatch.setattr(main_window, "mouse_button_down", lambda: True)
-    win.view.startDrag(Qt.CopyAction)
-    assert sorted(os.path.basename(p) for p in dragged) == ["a.txt", "folder"] and all(map(os.path.exists, dragged))
-    # released before unpacking finished: asks where to put them
-    out = tmp_path / "chosen"
-    out.mkdir()
+    def fake_drag(view, paths, unpack=None):
+        assert view.dragging_out
+        assert sorted(os.path.basename(p) for p in paths) == ["a.txt", "folder"]
+        assert not any(map(os.path.exists, paths))          # the drag starts before anything is unpacked
+        calls.append((paths, unpack() if dropped else None))
+        assert all(map(os.path.exists, paths)) == dropped
+    monkeypatch.setattr(dragout, "drag", fake_drag)
+    monkeypatch.setattr(dragout, "can_unpack_on_drop", lambda: True)
+    for dropped in (False, True):
+        win.view.startDrag(Qt.CopyAction)
+        assert not win.view.dragging_out
+    assert len(calls) == 2 and sorted(calls[1][0]) == sorted(calls[1][1])
+    assert sorted(r.name for r in win._selected_rows()) == ["a.txt", "folder"]
+
+
+def test_drag_out_where_the_release_is_not_reported(win, monkeypatch):
+    """Wayland: unpacked first; when the button is up by then, the next drag starts at once. Never asks for a folder."""
+    from openrar.gui import dragout, main_window
+    win.open_archive_ui(str(win.t_dir / "arc.zip"))
+    select(win, "a.txt")
+    dragged = []
+    monkeypatch.setattr(dragout, "drag", lambda view, paths, unpack=None: dragged.append(paths))
+    monkeypatch.setattr(dragout, "can_unpack_on_drop", lambda: False)
     monkeypatch.setattr(main_window, "mouse_button_down", lambda: False)
-    monkeypatch.setattr(main_window.QFileDialog, "getExistingDirectory", staticmethod(lambda *a: str(out)))
+    monkeypatch.setattr(main_window.QFileDialog, "getExistingDirectory", staticmethod(lambda *a: pytest.fail("asked")))
     win.view.startDrag(Qt.CopyAction)
-    assert (out / "a.txt").exists() and (out / "folder").is_dir()
+    assert not dragged
+    monkeypatch.setattr(win, "extract_selection_to_temp", lambda: pytest.fail("unpacked again"))
+    win.view.startDrag(Qt.CopyAction)
+    assert [os.path.basename(p) for p in dragged[0]] == ["a.txt"] and os.path.exists(dragged[0][0])
+
+
+def test_archive_files_cannot_be_dropped_on_their_own_list(win, monkeypatch):
+    win.open_archive_ui(str(win.t_dir / "arc.zip"))
+    win.view.dragging_out = True                  # a native drag does not tell Qt where it came from
+    md = QMimeData()
+    md.setUrls([QUrl.fromLocalFile("x.txt")])
+    ev = QDragEnterEvent(QPointF(20, 20).toPoint(), Qt.CopyAction, md, Qt.LeftButton, Qt.NoModifier)
+    win.view.dragEnterEvent(ev)
+    assert not ev.isAccepted()
 
 
 # --------------------------------------------------------------------------- editing

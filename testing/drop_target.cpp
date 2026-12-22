@@ -9,7 +9,10 @@ struct T : IDropTarget {
   STDMETHODIMP QueryInterface(REFIID r, void** p){ if(r==IID_IUnknown||r==IID_IDropTarget){*p=this;return S_OK;} *p=0; return E_NOINTERFACE; }
   STDMETHODIMP_(ULONG) AddRef(){return 2;} STDMETHODIMP_(ULONG) Release(){return 1;}
   STDMETHODIMP DragEnter(IDataObject* o, DWORD, POINTL, DWORD* e){ FORMATETC f={CF_HDROP,0,DVASPECT_CONTENT,-1,TYMED_HGLOBAL};
-    fprintf(lg,"enter allowed=%lx hdrop=%lx\n",*e,o->QueryGetData(&f)); fflush(lg); *e=DROPEFFECT_COPY&*e; return S_OK; }
+    STGMEDIUM m; HRESULT g=o->GetData(&f,&m);
+    // like Explorer, look at the names while the mouse is still moving
+    UINT n=0; if(g==S_OK){ n=DragQueryFileW((HDROP)m.hGlobal,~0u,0,0); ReleaseStgMedium(&m);} IEnumFORMATETC* en=0; HRESULT x=o->EnumFormatEtc(DATADIR_GET,&en); if(en) en->Release();
+    fprintf(lg,"enter allowed=%lx hdrop=%lx names=%u enum=%lx\n",*e,o->QueryGetData(&f),n,x); fflush(lg); *e=DROPEFFECT_COPY&*e; return S_OK; }
   STDMETHODIMP DragOver(DWORD, POINTL, DWORD* e){ *e&=DROPEFFECT_COPY; return S_OK; }
   STDMETHODIMP DragLeave(){ return S_OK; }
   STDMETHODIMP Drop(IDataObject* o, DWORD, POINTL, DWORD* e){ FORMATETC f={CF_HDROP,0,DVASPECT_CONTENT,-1,TYMED_HGLOBAL}; STGMEDIUM m;
