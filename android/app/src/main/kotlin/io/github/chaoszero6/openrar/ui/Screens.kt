@@ -184,6 +184,8 @@ fun FilesScreen(vm: MainViewModel, snackbar: SnackbarHostState, onRequestAccess:
                                     onClick = { menu = false; vm.newFolder() })
                                 DropdownMenuItem(text = { Text(if (vm.showHidden) "Hide hidden files" else "Show hidden files") },
                                     onClick = { menu = false; vm.showHidden = !vm.showHidden; vm.refresh() })
+                                if (vm.hasRemembered) DropdownMenuItem(text = { Text("Forget remembered passwords") },
+                                    onClick = { menu = false; vm.forgetPasswords() })
                                 DropdownMenuItem(text = { Text("About") }, leadingIcon = { Icon(Icons.Outlined.Info, null) },
                                     onClick = { menu = false; onAbout() })
                             }
@@ -289,6 +291,8 @@ fun ArchiveScreen(vm: MainViewModel, snackbar: SnackbarHostState) {
                             DropdownMenu(menu, { menu = false }) {
                                 DropdownMenuItem(text = { Text("Extract all…") }, leadingIcon = { Icon(Icons.Outlined.Unarchive, null) },
                                     onClick = { menu = false; vm.extractDialog(null) })
+                                if (vm.hasRemembered) DropdownMenuItem(text = { Text("Forget remembered passwords") },
+                                    onClick = { menu = false; vm.forgetPasswords() })
                                 DropdownMenuItem(text = { Text("Close archive") }, onClick = { menu = false; vm.closeArchive() })
                             }
                         }

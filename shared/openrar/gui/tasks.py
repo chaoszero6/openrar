@@ -19,6 +19,33 @@ from ..core.util import human_size
 from . import icons
 
 
+class SessionPasswords:
+    """Passwords the user ticked "remember" for. Kept in memory only, until the window is closed."""
+
+    def __init__(self):
+        self._items: list[str] = []
+
+    def __iter__(self):
+        return iter(list(self._items))
+
+    def __len__(self):
+        return len(self._items)
+
+    def add(self, password: str):
+        self.discard(password)
+        self._items.insert(0, password)          # the newest is the most likely one
+
+    def discard(self, password: str | None):
+        if password in self._items:
+            self._items.remove(password)
+
+    def clear(self):
+        self._items.clear()
+
+
+session_passwords = SessionPasswords()
+
+
 class _Request:
     def __init__(self, kind, args):
         self.kind, self.args = kind, args
@@ -48,7 +75,8 @@ class GuiInteraction(Interaction):
     def __init__(self, parent=None, known_passwords=None):
         self.parent = parent
         self.known_passwords = list(known_passwords or [])
-        self.last_password = None
+        self._untried: dict[str, list[str]] = {}      # per archive: each one gets every password
+        self._answers: dict[str, str] = {}
         self._bridge = _Bridge(self._handle)
 
     def _ask(self, kind, *args):
@@ -63,11 +91,19 @@ class GuiInteraction(Interaction):
         return self._ask("overwrite", path, entry)
 
     def ask_password(self, archive, entry=""):
-        # try passwords from the organizer silently first
-        if self.known_passwords:
-            return self.known_passwords.pop(0)
+        """Remembered passwords and those from the organizer are tried first, without asking."""
+        if archive not in self._untried:
+            self._untried[archive] = list(dict.fromkeys([*session_passwords, *self.known_passwords]))
+        queue = self._untried[archive]
+        self.asked = not queue
+        if queue:
+            return queue.pop(0)
+        if entry:                                # the last answer was wrong: do not keep it
+            session_passwords.discard(self._answers.get(archive))
         pw = self._ask("password", archive, entry)
-        self.last_password = pw
+        if not pw:
+            raise Cancelled("Operation cancelled")       # the user's own choice, not an error to report
+        self._answers[archive] = pw
         return pw
 
     def _handle(self, kind, *args):

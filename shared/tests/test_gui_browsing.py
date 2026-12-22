@@ -383,3 +383,88 @@ def test_quick_add_packs_late_files_too(win):
             c._items["2"] = None
     appmod._in_rounds(c, work)
     assert rounds == [["1"], ["2"]]
+
+
+# --------------------------------------------------------------------------- remembered passwords
+class Asked:
+    """Answers the real password window: (password, tick "remember")."""
+
+    def __init__(self, monkeypatch, *answers):
+        from openrar.gui import dialogs
+        self.count, answers = 0, list(answers)
+
+        def fake_exec(d):
+            self.count += 1
+            if not answers:
+                return QDialog.Rejected
+            pw, keep = answers.pop(0)
+            d.edit.setEditText(pw)
+            if keep is not None:
+                d.remember.setChecked(keep)
+            return QDialog.Accepted
+        monkeypatch.setattr(dialogs.PasswordDialog, "keep", False)
+        monkeypatch.setattr(dialogs.PasswordDialog, "exec", fake_exec)
+
+
+@pytest.fixture
+def locked(win):
+    out = []
+    for i, pw in enumerate(("one", "one", "two")):
+        p = str(win.t_dir / f"locked{i}.7z")
+        ops.create(p, [str(win.t_dir / "a.txt")], CreateOptions(format="7z", password=pw, encrypt_names=True))
+        out.append(p)
+    return out
+
+
+def test_password_is_remembered_until_the_window_closes(win, locked, monkeypatch):
+    from openrar.gui.tasks import session_passwords
+    asked = Asked(monkeypatch, ("one", True), ("two", None))
+    assert win.open_archive_ui(locked[0]) and asked.count == 1
+    win.go_up()
+    assert win.open_archive_ui(locked[0]) and win.open_archive_ui(locked[1])      # the same and another archive
+    assert asked.count == 1
+    assert win.open_archive_ui(locked[2]) and asked.count == 2                    # another password: asks once
+    assert list(session_passwords) == ["two", "one"]                             # the box was still ticked
+    assert win.open_archive_ui(locked[0]) and asked.count == 2
+    win.s.save()
+    cfg = b"".join(open(os.path.join(r, f), "rb").read() for r, _, fs in os.walk(os.environ["XDG_CONFIG_HOME"]) for f in fs)
+    assert b'"one"' not in cfg and not win.s.passwords()                          # never on disk
+    win.close()
+    assert not list(session_passwords)
+
+
+def test_password_is_not_remembered_without_the_tick(win, locked, monkeypatch):
+    asked = Asked(monkeypatch, ("one", False), ("one", False))
+    assert win.open_archive_ui(locked[0]) and win.open_archive_ui(locked[1]) and asked.count == 2
+
+
+def test_wrong_password_is_not_kept_and_forget_works(win, locked, monkeypatch):
+    from openrar.gui.tasks import session_passwords
+    asked = Asked(monkeypatch, ("typo", True), ("one", True))
+    assert win.open_archive_ui(locked[0]) and asked.count == 2
+    assert list(session_passwords) == ["one"]
+    win.cmd_forget_passwords()
+    assert not win.open_archive_ui(locked[1]) and asked.count == 3                # asked again, cancelled
+
+
+def test_remembered_passwords_open_every_archive_in_one_go(win, locked, monkeypatch):
+    """Each archive gets every known password; more than five of them do not end the search."""
+    from openrar.gui.tasks import session_passwords
+    asked = Asked(monkeypatch)
+    for pw in ("one", "two", "3", "4", "5", "6", "7", "8"):
+        session_passwords.add(pw)
+    out = win.t_dir / "out"
+    assert win._run_extract([(a, ExtractOptions(dest=str(out / str(i))), None) for i, a in enumerate(locked)])
+    assert asked.count == 0 and all((out / str(i) / "a.txt").exists() for i in range(3))
+
+
+def test_adding_uses_the_remembered_password(win, monkeypatch):
+    from openrar.gui.tasks import session_passwords
+    enc = str(win.t_dir / "enc.zip")
+    ops.create(enc, [str(win.t_dir / "a.txt")], CreateOptions(password="right"))
+    win.open_archive_ui(enc)
+    asked = Asked(monkeypatch)
+    session_passwords.add("right")
+    session_passwords.add("other")
+    win._add_into_archive([str(win.t_dir / "b.txt")])
+    assert asked.count == 0 and names(win.t_dir / "enc.zip") == ["a.txt", "b.txt"]

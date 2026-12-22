@@ -198,10 +198,10 @@ class Handler:
             try:
                 return fn()
             except (PasswordRequired, BadPassword) as exc:
-                attempts += 1
-                if attempts > 5:
+                if attempts >= 5:
                     raise
                 pw = self.ui.ask_password(self.path, str(exc) if isinstance(exc, BadPassword) else "")
+                attempts += self.ui.asked        # passwords tried without asking do not count
                 if not pw:
                     raise
                 self.password = pw

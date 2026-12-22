@@ -27,7 +27,7 @@ from ..platform import current
 from . import dragout, icons, theme
 from .dialogs import AddDialog, ExtractDialog, PasswordDialog
 from .models import ArchiveIndex, FileListModel, Row, list_directory
-from .tasks import DiagnosticsDialog, GuiInteraction, run_task, show_error
+from .tasks import DiagnosticsDialog, GuiInteraction, run_task, session_passwords, show_error
 from .tool_dialogs import (AboutDialog, BenchmarkDialog, CommentDialog, ConvertDialog, FavoritesDialog, FindDialog,
                            InfoDialog, PasswordOrganizer, SettingsDialog, SfxDialog, WizardDialog)
 
@@ -299,6 +299,7 @@ class MainWindow(QMainWindow):
         self.a_report = A("Generate report...", "report", "Alt+G", self.cmd_report)
         self.a_settings = A("Settings...", "settings", "Ctrl+S", self.cmd_settings, accent=False)
         self.a_passwords = A("Organize passwords...", "key", "Ctrl+P", self.cmd_passwords, accent=False)
+        self.a_forget = A("Forget remembered passwords", None, None, self.cmd_forget_passwords)
         self.a_up = A("Up one level", "up", "Backspace", self.go_up, accent=False)
         self.a_open = A("Open archive...", "archive", "Ctrl+O", self.cmd_open)
         self.a_refresh = A("Refresh", "refresh", "F5", self.refresh, accent=False)
@@ -416,6 +417,7 @@ class MainWindow(QMainWindow):
         m = mb.addMenu("&Options")
         m.addAction(self.a_settings)
         m.addAction(self.a_passwords)
+        m.addAction(self.a_forget)
         m.addAction(self.a_tree)
         tm = m.addMenu(icons.icon("theme", False), "Theme")
         for key, label in (("system", "Follow Windows"), ("light", "Light"), ("dark", "Dark")):
@@ -817,8 +819,10 @@ class MainWindow(QMainWindow):
     def _ask_archive_password(self) -> bool:
         """New files in an encrypted archive must be encrypted too, with the password the others have."""
         note = "New files are encrypted with the same password."
+        remembered = list(session_passwords)
         while True:
-            pw = PasswordDialog.ask(self, self.archive_path, note)
+            asked = not remembered
+            pw = PasswordDialog.ask(self, self.archive_path, note) if asked else remembered.pop(0)
             if not pw:
                 return False
             ok, good, *_ = run_task(self, "Checking password", lambda r, ui: _password_fits(self.archive_path, pw))
@@ -827,7 +831,9 @@ class MainWindow(QMainWindow):
             if good:
                 self.archive_password = pw
                 return True
-            note = "Wrong password. Try again."
+            if asked:
+                session_passwords.discard(pw)
+                note = "Wrong password. Try again."
 
     def can_drop_on(self, r: Row) -> bool:
         if self.mode == "archive":
@@ -1360,6 +1366,12 @@ class MainWindow(QMainWindow):
     def cmd_passwords(self):
         PasswordOrganizer(self).exec()
 
+    def cmd_forget_passwords(self):
+        n = len(session_passwords)
+        session_passwords.clear()
+        self.statusBar().showMessage(f"{n} remembered password(s) forgotten." if n else
+                                     "No passwords are remembered.", 5000)
+
     def set_theme(self, key):
         self.s["theme"] = key
         self.s.save()
@@ -1490,6 +1502,7 @@ class MainWindow(QMainWindow):
         self.s["window_geometry"] = bytes(self.saveGeometry()).hex()
         self.s.save()
         shutil.rmtree(self.temp_root, ignore_errors=True)
+        session_passwords.clear()
         super().closeEvent(ev)
 
 

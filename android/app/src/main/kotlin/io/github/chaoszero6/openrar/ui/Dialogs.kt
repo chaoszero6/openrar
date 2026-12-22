@@ -132,6 +132,7 @@ private fun PasswordDialog(d: Dialog.Password, vm: MainViewModel) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (d.wrong) "The password for ${d.name} is not correct. Try again." else "${d.name} is encrypted.")
                 PasswordField(pw, { pw = it }, "Password", show, Modifier.focusRequester(rememberFocus()), ::ok) { show = !show }
+                Check(vm.keepPasswords, "Remember until I close OpenRAR") { vm.keepPasswords = it }
             }
         },
         confirmButton = {

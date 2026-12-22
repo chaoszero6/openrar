@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDia
                                QInputDialog, QLabel, QLineEdit, QMessageBox, QPlainTextEdit, QPushButton,
                                QRadioButton, QTabWidget, QTreeView, QVBoxLayout, QWidget)
 
+from .. import APP_NAME
 from ..core.model import CreateOptions, Entry, ExtractOptions
 from ..core.util import archive_extension, default_archive_name, human_size, parse_size, same_path
 from ..core.writers import FORMATS, LEVEL_NAMES, METHODS
@@ -100,6 +101,8 @@ class OverwriteDialog(QDialog):
 
 
 class PasswordDialog(QDialog):
+    keep = False                                 # the "remember" box stays as it was used last
+
     def __init__(self, parent, archive: str, note: str = ""):
         super().__init__(parent)
         self.setWindowTitle("Enter password")
@@ -124,6 +127,11 @@ class PasswordDialog(QDialog):
         self.show_pw = QCheckBox("Show password")
         self.show_pw.toggled.connect(lambda on: self.edit.lineEdit().setEchoMode(QLineEdit.Normal if on else QLineEdit.Password))
         lay.addWidget(self.show_pw)
+        self.remember = QCheckBox(f"&Remember until I close {APP_NAME}")
+        self.remember.setToolTip("Other archives with this password then open without asking.\n"
+                                 "It is kept in memory only and never saved to disk.")
+        self.remember.setChecked(PasswordDialog.keep)
+        lay.addWidget(self.remember)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         bb.accepted.connect(self.accept)
         bb.rejected.connect(self.reject)
@@ -136,9 +144,13 @@ class PasswordDialog(QDialog):
     @staticmethod
     def ask(parent, archive, note=""):
         d = PasswordDialog(parent, archive, note)
-        if d.exec() == QDialog.Accepted and d.password():
-            return d.password()
-        return None
+        if d.exec() != QDialog.Accepted or not d.password():
+            return None
+        from .tasks import session_passwords
+        PasswordDialog.keep = d.remember.isChecked()
+        if PasswordDialog.keep:
+            session_passwords.add(d.password())
+        return d.password()
 
 
 class SetPasswordDialog(QDialog):

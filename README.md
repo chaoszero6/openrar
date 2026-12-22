@@ -24,6 +24,7 @@ Downloads for every platform are on the [Releases](../../releases) page.
 | **Repair** | recovery records (`archive.orr`), salvage of damaged ZIPs | – |
 | **Editing** | add, update, freshen, sync, delete, rename, edit files in place, lock, comments | delete, rename, add (ZIP) |
 | **Tools** | find (inside archives too), convert, benchmark, virus scan, reports, wizard, test | test, info, view and share files from archives |
+| **Passwords** | remember until the window is closed (memory only), or keep in the encrypted organizer | remember until the app is closed (memory only) |
 | **Integration** | Explorer / file-manager context menus, file associations, drag & drop in both directions and onto folders, full keyboard use (Enter opens) | "Open with", share sheet ("Compress with OpenRAR") |
 | **Command line** | `orar` with rar-style commands and switches | – |
 

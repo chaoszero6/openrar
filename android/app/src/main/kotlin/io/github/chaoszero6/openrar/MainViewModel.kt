@@ -73,6 +73,12 @@ sealed interface Dialog {
     data class Rename(val title: String, val current: String, val onRename: (String) -> Unit) : Dialog
 }
 
+/** The passwords tried on one archive during one operation. */
+private class PasswordTries {
+    val tried = mutableSetOf<String>()
+    var entered: String? = null
+}
+
 class MainViewModel(app: Application) : AndroidViewModel(app) {
     private val ctx get() = getApplication<Application>()
     private val worker = Executors.newSingleThreadExecutor().asCoroutineDispatcher()
@@ -91,6 +97,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     var task by mutableStateOf<TaskState?>(null)
     var dialog by mutableStateOf<Dialog?>(null)
     val messages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 8)
+
+    /** Passwords the user ticked "remember" for: in memory only, until the app is closed. Newest first. */
+    private val remembered = java.util.concurrent.CopyOnWriteArrayList<String>()
+    /** The "remember" box stays as it was used last. */
+    var keepPasswords by mutableStateOf(false)
+    val hasRemembered get() = remembered.isNotEmpty()
 
     init {
         NativeRarReader.install()          // RAR5 / encrypted headers / volumes; junrar (RAR 4.x) otherwise
@@ -201,21 +213,27 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         runTask("Opening $displayName", determinate = false) { openNow(file, password, displayName, extractBase) }
     }
 
-    /** Open inside an already running task; a password prompt restarts opening once answered. */
+    /** Open inside an already running task. */
     private suspend fun openNow(file: File, password: CharArray?, displayName: String, extractBase: File?) {
-        try {
-            val r = Archives.open(file, password)
-            val a = OpenArchive(file, displayName, r, password, extractBase ?: file.parentFile ?: Storage.downloads())
-            withContext(Dispatchers.Main) {
-                archive?.reader?.let { old -> closeReader(old) }
-                archive = a
-                folder = ""
-                selectedEntries.clear()
+        val tries = PasswordTries()
+        var pw = password
+        while (true) {
+            val wrong = try {
+                val r = Archives.open(file, pw)
+                val a = OpenArchive(file, displayName, r, pw, extractBase ?: file.parentFile ?: Storage.downloads())
+                withContext(Dispatchers.Main) {
+                    archive?.reader?.let { old -> closeReader(old) }
+                    archive = a
+                    folder = ""
+                    selectedEntries.clear()
+                }
+                return
+            } catch (e: PasswordRequiredException) {
+                false
+            } catch (e: WrongPasswordException) {
+                true
             }
-        } catch (e: PasswordRequiredException) {
-            askPassword(displayName, false) { pw -> pw?.let { openArchive(file, it, displayName, extractBase) } }
-        } catch (e: WrongPasswordException) {
-            askPassword(displayName, true) { pw -> pw?.let { openArchive(file, it, displayName, extractBase) } }
+            pw = nextPassword(displayName, wrong, tries) ?: return
         }
     }
 
@@ -272,6 +290,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val a0 = archive ?: return
         runTask("Extracting ${a0.displayName}") { p ->
             var a = a0
+            val tries = PasswordTries()
             while (true) {
                 try {
                     val res = a.reader.extract(selection, ExtractOptions(dest, mode, keepPaths, stripPrefix), p, ::askOverwrite)
@@ -286,11 +305,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     return@runTask
                 } catch (e: PasswordRequiredException) {
-                    val pw = awaitPassword(a.displayName, false) ?: return@runTask
-                    a = reopen(a, pw)
+                    a = unlock(a, false, tries) ?: return@runTask
                 } catch (e: WrongPasswordException) {
-                    val pw = awaitPassword(a.displayName, true) ?: return@runTask
-                    a = reopen(a, pw)
+                    a = unlock(a, true, tries) ?: return@runTask
                 }
             }
         }
@@ -310,6 +327,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         runTask("Preparing ${paths.size} file(s)") { p ->
             val dest = File(ctx.cacheDir, "$kind/${SystemClock.elapsedRealtime()}")
             var a = a0
+            val tries = PasswordTries()
             while (true) {
                 try {
                     val res = a.reader.extract(paths, ExtractOptions(dest, OverwriteMode.RENAME, keepPaths = false), p)
@@ -317,9 +335,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     withContext(Dispatchers.Main) { then(res.extracted) }
                     return@runTask
                 } catch (e: PasswordRequiredException) {
-                    a = reopen(a, awaitPassword(a.displayName, false) ?: return@runTask)
+                    a = unlock(a, false, tries) ?: return@runTask
                 } catch (e: WrongPasswordException) {
-                    a = reopen(a, awaitPassword(a.displayName, true) ?: return@runTask)
+                    a = unlock(a, true, tries) ?: return@runTask
                 }
             }
         }
@@ -329,6 +347,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val a0 = archive ?: return
         runTask("Testing ${a0.displayName}") { p ->
             var a = a0
+            val tries = PasswordTries()
             while (true) {
                 try {
                     val errs = a.reader.test(p)
@@ -338,9 +357,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
                     }
                     return@runTask
                 } catch (e: PasswordRequiredException) {
-                    a = reopen(a, awaitPassword(a.displayName, false) ?: return@runTask)
+                    a = unlock(a, false, tries) ?: return@runTask
                 } catch (e: WrongPasswordException) {
-                    a = reopen(a, awaitPassword(a.displayName, true) ?: return@runTask)
+                    a = unlock(a, true, tries) ?: return@runTask
                 }
             }
         }
@@ -470,15 +489,45 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         task?.cancelled = true
     }
 
-    private fun askPassword(name: String, wrong: Boolean, then: (CharArray?) -> Unit) {
-        viewModelScope.launch(Dispatchers.Main) { dialog = Dialog.Password(name, wrong) { then(it) } }
+    /** Re-open `a` with the next password. Null when the user cancels. */
+    private suspend fun unlock(a: OpenArchive, wrong: Boolean, tries: PasswordTries): OpenArchive? {
+        var isWrong = wrong
+        var closed = false
+        while (true) {
+            val pw = nextPassword(a.displayName, isWrong, tries)
+            if (pw == null) {
+                if (closed) reopen(a)            // the archive on screen must stay usable
+                return null
+            }
+            try {
+                return reopen(a, pw)
+            } catch (e: WrongPasswordException) {
+                isWrong = true
+                closed = true
+            }
+        }
     }
 
-    /** Ask for a password from the worker thread and wait for the answer. */
-    private suspend fun awaitPassword(name: String, wrong: Boolean): CharArray? {
+    /** Remembered passwords first, without asking; then the user, from the worker thread. */
+    private suspend fun nextPassword(name: String, wrong: Boolean, tries: PasswordTries): CharArray? {
+        val last = tries.entered
+        if (wrong && last != null) remembered.remove(last)
+        remembered.firstOrNull { tries.tried.add(it) }?.let { return it.toCharArray() }
         val d = CompletableDeferred<CharArray?>()
-        withContext(Dispatchers.Main) { dialog = Dialog.Password(name, wrong) { d.complete(it) } }
-        return d.await()
+        withContext(Dispatchers.Main) { dialog = Dialog.Password(name, wrong && last != null) { d.complete(it) } }
+        val pw = d.await() ?: return null
+        tries.entered = String(pw)
+        tries.tried.add(String(pw))
+        if (keepPasswords) {
+            remembered.remove(String(pw))
+            remembered.add(0, String(pw))
+        }
+        return pw
+    }
+
+    fun forgetPasswords() {
+        remembered.clear()
+        toast("Remembered passwords forgotten")
     }
 
     /** Called by the extractor on the worker thread; blocks until the user answers. */
@@ -502,6 +551,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     override fun onCleared() {
+        remembered.clear()
         archive?.reader?.let { runCatching { it.close() } }
         worker.close()
     }

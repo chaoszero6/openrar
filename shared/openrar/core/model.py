@@ -190,6 +190,8 @@ class Reporter:
 class Interaction:
     """Questions an operation may need to ask the user. GUI and CLI subclass this."""
 
+    asked = True          # False when the last password came from a list of known ones, not from the user
+
     def ask_overwrite(self, path: str, entry: Entry) -> str:
         """Return one of: yes, no, yes_all, no_all, rename, cancel."""
         return "no"
