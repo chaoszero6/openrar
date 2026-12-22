@@ -55,7 +55,7 @@ class ZipReader(file: File, password: CharArray?) : ArchiveReader(file, password
         )
     }
 
-    override fun stream(selected: Set<String>?, sink: EntrySink, progress: Progress): List<String> {
+    public override fun stream(selected: Set<String>?, sink: EntrySink, progress: Progress): List<String> {
         val errors = mutableListOf<String>()
         for ((h, e) in headers.zip(entries)) {
             if (e.isDirectory || (selected != null && e.path !in selected)) continue
@@ -75,7 +75,7 @@ class ZipReader(file: File, password: CharArray?) : ArchiveReader(file, password
     override fun close() = zip.close()
 }
 
-// ================================================================== split ZIP (name.zip.001 ...), no AES
+// ================================================================== split ZIP (name.zip.001 ...)
 class SplitZipReader(file: File, password: CharArray?) : ArchiveReader(file, password) {
     private val channel = SplitFileChannel.read(Volumes.list(file))
     private val zip = try {
@@ -93,17 +93,42 @@ class SplitZipReader(file: File, password: CharArray?) : ArchiveReader(file, pas
         )
     }
 
+    private var joined: File? = null
+
+    /** zip4j decrypts, but only reads a single file: encrypted volumes are joined in the temporary folder first. */
+    private fun join(progress: Progress): File = joined ?: File.createTempFile("openrar-join", ".zip").also { tmp ->
+        joined = tmp                                       // removed by close(), also when joining fails
+        tmp.outputStream().use { out ->
+            val buf = ByteArray(256 * 1024)
+            for (v in volumes) v.inputStream().use { inp ->
+                while (true) {
+                    progress.check()
+                    val n = inp.read(buf)
+                    if (n < 0) break
+                    out.write(buf, 0, n)
+                }
+            }
+        }
+    }
+
     override fun stream(selected: Set<String>?, sink: EntrySink, progress: Progress): List<String> {
+        val chosen = entries.filter { !it.isDirectory && (selected == null || it.path in selected) }
+        if (chosen.any { it.encrypted }) {
+            if (password == null) throw PasswordRequiredException()
+            return ZipReader(join(progress), password).use { it.stream(selected, sink, progress) }
+        }
         val errors = mutableListOf<String>()
         for ((z, e) in raw.zip(entries)) {
             if (e.isDirectory || (selected != null && e.path !in selected)) continue
-            if (e.encrypted) throw UnsupportedArchiveException("Encrypted split ZIP archives are not supported on Android. Join the volumes on a computer first.")
             deliver(e, sink, progress, errors) { zip.getInputStream(z) }
         }
         return errors
     }
 
-    override fun close() = zip.close()
+    override fun close() {
+        joined?.delete()
+        zip.close()
+    }
 }
 
 // ================================================================== 7z (commons-compress: AES-256, encrypted names)
@@ -145,7 +170,11 @@ class SevenZipReader(file: File, password: CharArray?, override val namesEncrypt
             val z = sz.nextEntry ?: break
             val e = ArchiveEntry(Paths.normalize(z.name ?: ""), z.isDirectory, z.size, encrypted = z.contentMethods?.any { it.method == SevenZMethod.AES256SHA256 } == true,
                 modified = if (z.hasLastModifiedDate) z.lastModifiedDate.time else null)
-            if (e.isDirectory || !z.hasStream() || (selected != null && e.path !in selected)) continue
+            if (e.isDirectory || z.isAntiItem || (selected != null && e.path !in selected)) continue
+            if (!z.hasStream()) {                          // an empty file has no data in the archive
+                deliver(e.copy(size = 0), sink, progress, errors) { ByteArray(0).inputStream() }
+                continue
+            }
             if (e.encrypted && password == null) throw PasswordRequiredException()
             val isFirst = first
             first = false

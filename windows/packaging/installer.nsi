@@ -7,7 +7,7 @@ Target amd64-unicode
 SetCompressor /SOLID lzma
 
 !ifndef VERSION
-  !define VERSION "1.1.1"
+  !define VERSION "1.2.0"
 !endif
 !define APP "OpenRAR"
 !define UNINST_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\${APP}"

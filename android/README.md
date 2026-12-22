@@ -10,7 +10,7 @@ A native Kotlin app (Jetpack Compose, Material 3, Android 8.0+).
   view or share single files straight from an archive; test archives; archive information and comments.
 * **Create** ZIP (optional AES-256 password), 7Z, TAR, TAR.GZ, TAR.BZ2 and TAR.XZ with six compression levels,
   split volumes (10 MB … 4 GB presets), test afterwards and delete the originals.
-* **Edit ZIP archives**: delete, rename, add files (respects OpenRAR's lock flag).
+* **Edit ZIP archives**: delete, rename, add files, with test and delete afterwards (respects OpenRAR's lock flag).
 * **Other apps**: *Open with OpenRAR* for archives (also from browsers, mail and messaging apps) and *Compress with
   OpenRAR* in the share sheet.
 * Material You colours on Android 12+, dark mode, edge-to-edge.

@@ -14,6 +14,7 @@ import android.webkit.MimeTypeMap
 import android.widget.Toast
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import io.github.chaoszero6.openrar.core.Paths
 import java.io.File
 
 object Storage {
@@ -77,11 +78,11 @@ object Storage {
     }
 
     /** Copy a content:// URI into the app cache (archives opened from other apps, shared files). */
-    fun copyToCache(ctx: Context, uri: Uri, folder: String): File {
+    fun copyToCache(ctx: Context, uri: Uri, folder: String, unique: Boolean = false): File {
         if (uri.scheme == "file") uri.path?.let { p -> File(p).takeIf { it.canRead() }?.let { return it } }
         val name = displayName(ctx, uri).replace('/', '_')
         val dir = File(ctx.cacheDir, folder).apply { mkdirs() }
-        val f = File(dir, name)
+        val f = File(dir, name).let { if (unique) Paths.uniqueFile(it) else it }     // two shared "image.jpg"
         ctx.contentResolver.openInputStream(uri)!!.use { inp -> f.outputStream().use { inp.copyTo(it, 256 * 1024) } }
         return f
     }

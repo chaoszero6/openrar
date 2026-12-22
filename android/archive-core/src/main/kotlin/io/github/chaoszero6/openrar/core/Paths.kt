@@ -19,16 +19,36 @@ object Paths {
         return parts.joinToString("/") { p -> p.replace(BAD_CHARS, "_").trimEnd(' ', '.').ifEmpty { "_" } }
     }
 
+    /** "dir/photo.jpg", 2 -> "dir/photo (2).jpg" */
+    fun numbered(path: String, i: Int): String {
+        val name = path.substringAfterLast('/')
+        val dot = name.lastIndexOf('.')
+        val ext = if (dot > 0) name.substring(dot) else ""
+        return path.removeSuffix(ext) + " ($i)" + ext
+    }
+
     fun uniqueFile(f: File): File {
         if (!f.exists()) return f
-        val base = f.name.substringBeforeLast('.', f.name)
-        val ext = if (f.name.contains('.')) "." + f.name.substringAfterLast('.') else ""
         var i = 1
         while (true) {
-            val c = File(f.parentFile, "$base ($i)$ext")
+            val c = File(f.parentFile, numbered(f.name, i))
             if (!c.exists()) return c
             i++
         }
+    }
+
+    /** Suggested name (without extension) for an archive of `sources`; never the name of one of them. */
+    fun suggestArchiveName(sources: List<File>, destDir: File, folderName: String?): String {
+        val one = sources.singleOrNull()
+        val base = when {
+            one == null -> folderName ?: "archive"
+            one.isDirectory -> one.name
+            else -> stripArchiveExtension(one.name).ifEmpty { one.name }
+        }
+        var name = base
+        var i = 1
+        while (sources.any { it.absoluteFile == File(destDir, "$name.zip").absoluteFile }) name = "$base (${i++})"
+        return name
     }
 
     /** "photos.tar.gz" -> "photos", "a.7z.001" -> "a", "b.part1.rar" -> "b" */

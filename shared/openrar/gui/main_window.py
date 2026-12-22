@@ -1,28 +1,32 @@
 """OpenRAR main window: browse folders and archives, and run every command."""
 from __future__ import annotations
 
+import errno
 import html
 import os
 import shutil
 import subprocess
 import tempfile
+from dataclasses import dataclass
 
-from PySide6.QtCore import QDir, QFile, QFileSystemWatcher, QItemSelectionModel, QModelIndex, QSize, Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDrag, QGuiApplication, QKeySequence, QStandardItem, QStandardItemModel
+from PySide6.QtCore import (QDir, QFile, QFileSystemWatcher, QItemSelectionModel, QMimeData, QModelIndex, QSize, Qt,
+                            QTimer, QUrl)
+from PySide6.QtGui import (QAction, QDrag, QGuiApplication, QKeySequence, QPen, QStandardItem, QStandardItemModel)
 from PySide6.QtWidgets import (QAbstractItemView, QApplication, QComboBox, QDialog, QFileDialog, QFileSystemModel,
                                QHBoxLayout, QInputDialog, QLabel, QMainWindow, QMenu, QMessageBox, QSplitter,
                                QToolBar, QToolButton, QTreeView, QVBoxLayout, QWidget)
 
 from .. import APP_NAME
+from ..core import fsops
 from ..core import operations as ops
 from ..core import recovery
 from ..core.formats import looks_like_archive, open_archive
-from ..core.model import CreateOptions, ExtractOptions
-from ..core.util import IS_WINDOWS, human_size, strip_archive_ext
+from ..core.model import BadPassword, CorruptArchive, CreateOptions, ExtractOptions, PasswordRequired
+from ..core.util import IS_WINDOWS, human_size, safe_relpath, same_path, strip_archive_ext
 from ..core.writers import format_from_path
 from ..platform import current
 from . import icons, theme
-from .dialogs import AddDialog, ExtractDialog
+from .dialogs import AddDialog, ExtractDialog, PasswordDialog
 from .models import ArchiveIndex, FileListModel, Row, list_directory
 from .tasks import DiagnosticsDialog, GuiInteraction, run_task, show_error
 from .tool_dialogs import (AboutDialog, BenchmarkDialog, CommentDialog, ConvertDialog, FavoritesDialog, FindDialog,
@@ -35,6 +39,15 @@ def open_with_system(path: str):
 
 def reveal(path: str):
     current().reveal(path)
+
+
+def mouse_button_down() -> bool:
+    """Is a mouse button held right now? Qt only knows the state as of the last event it processed."""
+    if IS_WINDOWS:
+        import ctypes
+        state = ctypes.windll.user32.GetAsyncKeyState
+        return bool((state(0x01) | state(0x02)) & 0x8000)
+    return QGuiApplication.mouseButtons() != Qt.NoButton
 
 
 class FileView(QTreeView):
@@ -56,39 +69,165 @@ class FileView(QTreeView):
         self.setAlternatingRowColors(True)
         self.setIconSize(QSize(18, 18))
         self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self._drop_row: Row | None = None
+
+    # ---- keyboard
+    def keyPressEvent(self, e):
+        if e.key() in (Qt.Key_Return, Qt.Key_Enter) and not e.modifiers() & ~Qt.KeypadModifier:
+            idx = self.currentIndex()
+            if idx.isValid():
+                self.win._activated(idx)
+            e.accept()
+            return
+        super().keyPressEvent(e)
+
+    # ---- drop
+    def _set_drop_row(self, row):
+        if row != self._drop_row:
+            self._drop_row = row
+            self.viewport().update()
+
+    def _target(self, e) -> Row | None:
+        """The folder or archive under the mouse, if files can be dropped into it."""
+        idx = self.indexAt(e.position().toPoint())
+        row = self.model().data(idx, Qt.UserRole) if idx.isValid() else None
+        if row is None or not self.win.can_drop_on(row):
+            return None
+        if e.source() is self and row in self.win._selected_rows():
+            return None
+        return row
 
     def dragEnterEvent(self, e):
-        if e.mimeData().hasUrls() and e.source() is not self:
-            e.acceptProposedAction()
+        if e.mimeData().hasUrls() and (e.source() is not self or self.win.mode == "fs"):
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
         else:
-            super().dragEnterEvent(e)
+            e.ignore()
 
     def dragMoveEvent(self, e):
-        if e.mimeData().hasUrls() and e.source() is not self:
-            e.acceptProposedAction()
-        else:
-            e.ignore()
-
-    def dropEvent(self, e):
-        if e.source() is self:
+        super().dragMoveEvent(e)                 # scrolls the list when the mouse is near its edge
+        if not e.mimeData().hasUrls():
             e.ignore()
             return
-        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
-        if paths:
-            e.acceptProposedAction()
-            QTimer.singleShot(0, lambda: self.win.on_drop(paths))
+        row = self._target(e)
+        self._set_drop_row(row)
+        if row is None and e.source() is self:
+            e.ignore()
+            return
+        # always "copy": with "move" the program the files come from would delete the originals itself
+        e.setDropAction(Qt.CopyAction)
+        e.accept()
 
+    def dragLeaveEvent(self, e):
+        self._set_drop_row(None)
+        super().dragLeaveEvent(e)
+
+    def dropEvent(self, e):
+        row, internal = self._target(e), e.source() is self
+        self._set_drop_row(None)
+        self.stopAutoScroll()
+        self.setState(QAbstractItemView.NoState)
+        paths = [u.toLocalFile() for u in e.mimeData().urls() if u.isLocalFile()]
+        if not paths or (internal and row is None):
+            e.ignore()
+            return
+        e.setDropAction(Qt.CopyAction)
+        e.accept()
+        QTimer.singleShot(0, lambda: self.win.on_drop([os.path.normpath(p) for p in paths], row, internal))
+
+    def drawRow(self, painter, option, index):
+        super().drawRow(painter, option, index)
+        if self._drop_row is not None and self.model().data(index, Qt.UserRole) is self._drop_row:
+            painter.save()
+            painter.setPen(QPen(self.palette().highlight().color(), 2))
+            painter.drawRect(option.rect.adjusted(1, 1, -2, -2))
+            painter.restore()
+
+    # ---- drag
     def startDrag(self, actions):
         if self.win.mode != "archive":
             return super().startDrag(actions)
         paths = self.win.extract_selection_to_temp()
         if not paths:
             return
-        md = self.model().mimeData([])
+        if not mouse_button_down():
+            # unpacking took longer than the mouse button was held (or a password was asked)
+            self.win.save_dragged(paths)
+            return
+        md = QMimeData()
         md.setUrls([QUrl.fromLocalFile(p) for p in paths])
         drag = QDrag(self)
         drag.setMimeData(md)
+        drag.setPixmap(icons.icon("folder" if len(paths) > 1 else "archive").pixmap(32, 32))
         drag.exec(Qt.CopyAction)
+
+
+class FolderTree(QTreeView):
+    """Folder pane; files can be dropped on its folders."""
+
+    def __init__(self, win: "MainWindow"):
+        super().__init__()
+        self.win = win
+        self.setAcceptDrops(True)
+        self.setDragDropMode(QAbstractItemView.DropOnly)
+
+    def _target(self, e) -> Row | None:
+        idx = self.indexAt(e.position().toPoint())
+        if not idx.isValid() or not e.mimeData().hasUrls():
+            return None
+        if self.model() is self.win.fs_tree_model:
+            path = os.path.normpath(self.win.fs_tree_model.filePath(idx))
+            return Row(name=os.path.basename(path) or path, is_dir=True, key=path, kind="dir")
+        if e.source() is self.win.view:
+            return None
+        key = idx.data(Qt.UserRole)
+        return Row(name=key.rsplit("/", 1)[-1], is_dir=True, key=key, kind="dir")
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls():
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
+        else:
+            e.ignore()
+
+    def dragMoveEvent(self, e):
+        super().dragMoveEvent(e)
+        if self._target(e) is None:
+            e.ignore()
+        else:
+            e.setDropAction(Qt.CopyAction)
+            e.accept()
+
+    def dropEvent(self, e):
+        row = self._target(e)
+        self.stopAutoScroll()
+        self.setState(QAbstractItemView.NoState)
+        paths = [os.path.normpath(u.toLocalFile()) for u in e.mimeData().urls() if u.isLocalFile()]
+        if row is None or not paths:
+            e.ignore()
+            return
+        internal = e.source() is self.win.view
+        e.setDropAction(Qt.CopyAction)
+        e.accept()
+        QTimer.singleShot(0, lambda: self.win.on_drop(paths, row, internal))
+
+
+@dataclass
+class NestedParent:
+    """The archive an opened nested archive came from."""
+    path: str
+    prefix: str
+    password: str | None
+    temp: str                 # the unpacked copy that is open now
+    signature: tuple          # its size and time when unpacked: a difference means it was edited
+
+
+def _signature(path: str) -> tuple:
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return ()
 
 
 class MainWindow(QMainWindow):
@@ -107,7 +246,7 @@ class MainWindow(QMainWindow):
         self.prefix = ""
         self.index: ArchiveIndex | None = None
         self.archive_meta = None
-        self.parents: list[tuple[str, str, str | None]] = []   # nested archive stack: (path, prefix, password)
+        self.parents: list[NestedParent] = []      # archives around the open one, outermost first
         self.temp_root = tempfile.mkdtemp(prefix="openrar-", dir=self.s["temp_dir"] or None)
         self.watcher = QFileSystemWatcher(self)
         self.watcher.fileChanged.connect(self._viewed_file_changed)
@@ -220,12 +359,13 @@ class MainWindow(QMainWindow):
         self.fs_tree_model.setFilter(QDir.AllDirs | QDir.NoDotAndDotDot | QDir.Drives)
         self.fs_tree_model.setRootPath("")
         self.arc_tree_model = QStandardItemModel(self)
-        self.tree = QTreeView()
+        self.tree = FolderTree(self)
         self.tree.setHeaderHidden(True)
         self.tree.setModel(self.fs_tree_model)
         for c in (1, 2, 3):
             self.tree.hideColumn(c)
         self.tree.clicked.connect(self._tree_clicked)
+        self.tree.activated.connect(self._tree_clicked)      # Enter
         self.tree.setVisible(self.s["show_tree"])
         self.model = FileListModel(self)
         self.view = FileView(self)
@@ -330,9 +470,11 @@ class MainWindow(QMainWindow):
             return pyzipper.is_zipfile(path)
         return k is not None
 
-    def show_fs(self, path: str, select: str | None = None):
+    def show_fs(self, path: str, select=None):
         self._leave_archive()
         self.mode = "fs"
+        while path and not os.path.isdir(path) and os.path.dirname(path) != path:
+            path = os.path.dirname(path)         # the folder is gone (deleted, or packed with "delete files")
         self.fs_path = os.path.normpath(path) if path else ""
         rows = list_directory(self.fs_path)
         self.model.set_rows(rows, "fs")
@@ -349,6 +491,8 @@ class MainWindow(QMainWindow):
         self.path_icon.setPixmap(icons.icon("folder").pixmap(18, 18))
 
     def open_archive_ui(self, path: str, prefix: str = "", password: str | None = None, nested=False):
+        if not nested:
+            self._save_nested()
         ui = GuiInteraction(self, known_passwords=[p for _l, p in self.s.passwords()])
 
         def job(rep, ui_):
@@ -377,13 +521,15 @@ class MainWindow(QMainWindow):
         self._build_archive_tree()
         return True
 
-    def _show_archive_folder(self, select: str | None = None):
+    def _show_archive_folder(self, select=None):
         self.model.set_rows(self.index.rows(self.prefix), "archive")
         shown = os.path.join(self.archive_path, self.prefix.replace("/", os.sep)) if self.prefix else self.archive_path
         self._after_nav(shown, select)
         self.path_icon.setPixmap(icons.icon("archive").pixmap(18, 18))
 
-    def _after_nav(self, shown: str, select: str | None):
+    def _after_nav(self, shown: str, select):
+        """`select`: name(s) or key(s) to select. Otherwise nothing is selected, only the cursor is placed: a file
+        nobody clicked must not end up in the next Add, Extract or Delete."""
         self.path_box.blockSignals(True)
         self.path_box.clear()
         items = [shown]
@@ -399,15 +545,14 @@ class MainWindow(QMainWindow):
         self.path_box.blockSignals(False)
         self._autosize_columns()
         self.view.setFocus()
-        target = 1 if self.model.rowCount() > 1 else 0
-        if select:
-            for i, r in enumerate(self.model.rows):
-                if r.name == select or r.key == select:
-                    target = i
-                    break
+        wanted = {select} if isinstance(select, str) else set(select or ())
+        found = [i for i, r in enumerate(self.model.rows) if r.kind != "up" and (r.name in wanted or r.key in wanted)]
         if self.model.rowCount():
-            idx = self.model.index(target, 0)
-            self.view.selectionModel().setCurrentIndex(idx, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows)
+            sm = self.view.selectionModel()
+            idx = self.model.index(found[0] if found else min(1, self.model.rowCount() - 1), 0)
+            sm.setCurrentIndex(idx, QItemSelectionModel.NoUpdate)
+            for i in found:
+                sm.select(self.model.index(i, 0), QItemSelectionModel.Select | QItemSelectionModel.Rows)
             self.view.scrollTo(idx)
         self._update_status()
         self._update_actions()
@@ -431,6 +576,8 @@ class MainWindow(QMainWindow):
     def _leave_archive(self):
         if self.mode == "archive":
             self._save_columns()
+        self._save_nested()
+        self.parents.clear()
         self.mode = "fs"
         self.index = None
         self.archive_meta = None
@@ -443,9 +590,10 @@ class MainWindow(QMainWindow):
                 self._show_archive_folder(select=child)
                 return
             if self.parents:
-                path, prefix, pw = self.parents.pop()
+                self._save_nested(levels=1)
+                p = self.parents.pop()
                 name = os.path.basename(self.archive_path)
-                if self.open_archive_ui(path, prefix, pw, nested=True):
+                if self.open_archive_ui(p.path, p.prefix, p.password, nested=True):
                     self._show_archive_folder(select=name)
                 return
             folder, name = os.path.split(self.archive_path)
@@ -460,12 +608,33 @@ class MainWindow(QMainWindow):
         else:
             self.show_fs(parent, select=os.path.basename(self.fs_path))
 
+    def _save_nested(self, levels: int | None = None):
+        """A nested archive is opened as a temporary copy. When it was edited, offer to put it back into the
+        archive it came from; without this the changes would be lost."""
+        yes = False
+        todo = self.parents[-levels:] if levels else list(self.parents)
+        for p in reversed(todo):
+            sig = _signature(p.temp)
+            if not sig or sig == p.signature:
+                continue
+            name, outer = os.path.basename(p.temp), os.path.basename(p.path)
+            if not yes and QMessageBox.question(self, APP_NAME, f"{name} was modified.\n\nUpdate it in {outer}?") \
+                    != QMessageBox.Yes:
+                break
+            yes = True
+            opts = CreateOptions(format=format_from_path(p.path), password=p.password or "",
+                                 level=self.s["default_level"])
+            ok, *_ = run_task(self, f"Updating {outer}",
+                              lambda rep, ui, p=p: ops.add_files(p.path, [p.temp], p.prefix, opts, rep, ui))
+            if not ok:
+                break
+            p.signature = sig
+
     def refresh(self):
         if self.mode == "archive":
-            self._reload_archive()
+            self._reload_archive(select=[r.key for r in self._selected_rows()])
         else:
-            sel = self._selected_rows()
-            self.show_fs(self.fs_path, select=sel[0].name if sel else None)
+            self.show_fs(self.fs_path, select=[r.key for r in self._selected_rows()])
 
     def _reload_archive(self, select=None):
         prefix = self.prefix
@@ -497,7 +666,8 @@ class MainWindow(QMainWindow):
         paths = self._extract_temp([r.key])
         if not paths:
             return
-        self.parents.append((self.archive_path, self.prefix, self.archive_password))
+        self.parents.append(NestedParent(self.archive_path, self.prefix, self.archive_password, paths[0],
+                                         _signature(paths[0])))
         if not self.open_archive_ui(paths[0], nested=True):
             self.parents.pop()
 
@@ -606,14 +776,23 @@ class MainWindow(QMainWindow):
             sel = [self.fs_path]
         self.add_dialog(sel)
 
-    def add_dialog(self, files: list[str], archive: str = "") -> list[str] | None:
+    def add_dialog(self, files: list[str], archive: str = "", collector=None) -> list[str] | None:
         d = AddDialog(self if self.isVisible() else None, files, archive, self.s, existing=bool(archive))
-        if d.exec() != QDialog.Accepted:
+        if collector:                      # Explorer may still be handing over selected files
+            d.add_sources(collector.items)
+            collector.arrived.connect(d.add_sources)
+        d.raise_()
+        d.activateWindow()
+        accepted = d.exec() == QDialog.Accepted
+        if collector:
+            collector.finish()
+        if not accepted:
             return None
         dest = d.archive_path()
         opts = d.options()
         sources = d.source_files()
-        self.s["default_format"] = opts.format
+        if not archive and not opts.sfx:
+            self.s["default_format"] = opts.format
         self.s["default_level"] = opts.level
         self.s.save()
         ok, outs, err, msgs = run_task(self, f"Creating {os.path.basename(dest)}",
@@ -624,30 +803,95 @@ class MainWindow(QMainWindow):
             self.show_fs(self.fs_path, select=os.path.basename(outs[0]) if outs else None)
         return outs if ok else None
 
-    def _add_into_archive(self, files: list[str]):
+    def _add_into_archive(self, files: list[str], into: str | None = None):
         if self.archive_meta and self.archive_meta.locked:
             QMessageBox.warning(self, APP_NAME, "This archive is locked and cannot be modified.")
             return
         fmt = format_from_path(self.archive_path)
+        if not self.archive_password and self.archive_meta and self.archive_meta.encrypted:
+            if not self._ask_archive_password():
+                return
         opts = CreateOptions(format=fmt, password=self.archive_password or "", level=self.s["default_level"])
-        if self.archive_password is None and self.archive_meta and self.archive_meta.encrypted:
-            opts.password = ""
-        ok, *_ = run_task(self, "Adding files", lambda r, ui: ops.add_files(self.archive_path, files, self.prefix,
+        into = self.prefix if into is None else into
+        ok, *_ = run_task(self, "Adding files", lambda r, ui: ops.add_files(self.archive_path, files, into,
                                                                             opts, r, ui))
         if ok:
-            self._reload_archive(select=os.path.basename(files[0]))
+            self._reload_archive(select=[os.path.basename(f) for f in files] if into == self.prefix else
+                                 into.rsplit("/", 1)[-1])
 
-    def on_drop(self, paths: list[str]):
+    def _ask_archive_password(self) -> bool:
+        """New files in an encrypted archive must be encrypted too, with the password the others have."""
+        note = "New files are encrypted with the same password."
+        while True:
+            pw = PasswordDialog.ask(self, self.archive_path, note)
+            if not pw:
+                return False
+            ok, good, *_ = run_task(self, "Checking password", lambda r, ui: _password_fits(self.archive_path, pw))
+            if not ok:
+                return False
+            if good:
+                self.archive_password = pw
+                return True
+            note = "Wrong password. Try again."
+
+    def can_drop_on(self, r: Row) -> bool:
         if self.mode == "archive":
-            names = "\n".join(os.path.basename(p) for p in paths[:10])
+            return r.is_dir
+        return r.is_dir or looks_like_archive(r.name)
+
+    def on_drop(self, paths: list[str], target: Row | None = None, internal: bool = False):
+        """Files dropped on the list, on a folder or archive in it, or on the folder tree."""
+        names = "\n".join(os.path.basename(p) for p in paths[:10])
+        more = f"\n... and {len(paths) - 10} more" if len(paths) > 10 else ""
+        if self.mode == "archive":
+            into = self.prefix
+            if target:
+                into = target.key if target.kind != "up" else self.prefix.rpartition("/")[0]
             if QMessageBox.question(self, "Add files", f"Add to {os.path.basename(self.archive_path)}"
-                                    f"{(' / ' + self.prefix) if self.prefix else ''}?\n\n{names}") == QMessageBox.Yes:
-                self._add_into_archive(paths)
+                                    f"{(' / ' + into) if into else ''}?\n\n{names}{more}") == QMessageBox.Yes:
+                self._add_into_archive(paths, into)
+            return
+        if target and target.is_dir:
+            dest = target.key if target.kind != "up" else os.path.dirname(self.fs_path)
+            if not all(same_path(os.path.dirname(p), dest) for p in paths):
+                self._drop_into_folder(paths, dest)
+            return
+        if target:
+            if QMessageBox.question(self, "Add files", f"Add {len(paths)} item(s) to {target.name}?\n\n{names}{more}") \
+                    == QMessageBox.Yes:
+                self._drop_into_archive_file(paths, target.key)
+            return
+        if internal:
             return
         if len(paths) == 1 and os.path.isfile(paths[0]) and looks_like_archive(paths[0]):
             self.open_archive_ui(paths[0])
             return
         self.add_dialog(paths)
+
+    def _drop_into_folder(self, paths: list[str], dest: str):
+        box = QMessageBox(QMessageBox.Question, APP_NAME, f"{len(paths)} item(s) to {dest}", parent=self)
+        box.setInformativeText("\n".join(os.path.basename(p) for p in paths[:10]) +
+                               (f"\n... and {len(paths) - 10} more" if len(paths) > 10 else ""))
+        move = box.addButton("Move here", QMessageBox.AcceptRole)
+        copy = box.addButton("Copy here", QMessageBox.AcceptRole)
+        box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(copy)
+        box.exec()
+        if box.clickedButton() not in (move, copy):
+            return
+        moving = box.clickedButton() is move
+        run_task(self, "Moving" if moving else "Copying", lambda r, ui: fsops.transfer(paths, dest, moving, r, ui))
+        self.refresh()
+
+    def _drop_into_archive_file(self, paths: list[str], archive: str):
+        if self.open_archive_ui(archive):
+            self._add_into_archive(paths)
+
+    def save_dragged(self, paths: list[str]):
+        """The mouse was released before the dragged files were unpacked: ask for the folder instead."""
+        dest = QFileDialog.getExistingDirectory(self, "Save the dragged files to", os.path.dirname(self.archive_path))
+        if dest:
+            run_task(self, "Copying", lambda r, ui: fsops.transfer(paths, os.path.normpath(dest), False, r, ui))
 
     def cmd_extract(self):
         if self.mode == "archive":
@@ -668,10 +912,19 @@ class MainWindow(QMainWindow):
             return
         self.extract_dialog(arcs)
 
-    def extract_dialog(self, arcs: list[str]) -> bool:
+    def extract_dialog(self, arcs: list[str], collector=None) -> bool:
         d = ExtractDialog(self if self.isVisible() else None, arcs, self.s)
-        if d.exec() != QDialog.Accepted:
+        if collector:
+            d.add_archives(collector.items)
+            collector.arrived.connect(d.add_archives)
+        d.raise_()
+        d.activateWindow()
+        accepted = d.exec() == QDialog.Accepted
+        if collector:
+            collector.finish()
+        if not accepted:
             return False
+        arcs = d.archives
         d.remember()
         return self._run_extract([(a, d.options_for(a), None) for a in arcs], d.open_after.isChecked())
 
@@ -743,7 +996,8 @@ class MainWindow(QMainWindow):
         if opts.password:
             self.archive_password = opts.password
         prefix = (self.prefix + "/") if self.prefix else ""
-        return [os.path.join(dest, *(n[len(prefix):] if n.startswith(prefix) else n).split("/")) for n in names]
+        # same rules as the extraction: characters Windows does not allow in names are replaced
+        return [os.path.join(dest, safe_relpath(n[len(prefix):] if n.startswith(prefix) else n)) for n in names]
 
     def extract_selection_to_temp(self) -> list[str]:
         sel = self._selected_rows()
@@ -806,12 +1060,17 @@ class MainWindow(QMainWindow):
         if self.mode == "fs":
             if QMessageBox.question(self, "Delete", f"Move {len(sel)} item(s) to the Recycle Bin?") != QMessageBox.Yes:
                 return
-            for r in sel:
-                if not QFile.moveToTrash(r.key):
-                    try:
-                        shutil.rmtree(r.key) if r.is_dir else os.remove(r.key)
-                    except OSError as exc:
-                        show_error(self, "Delete", exc)
+            failed = [r for r in sel if not _to_trash(r.key)]
+            if failed:
+                names = "\n".join(r.name for r in failed[:10]) + ("\n..." if len(failed) > 10 else "")
+                if QMessageBox.warning(self, "Delete", f"{len(failed)} item(s) cannot be moved to the Recycle Bin:\n\n"
+                                       f"{names}\n\nDelete them permanently? This cannot be undone.",
+                                       QMessageBox.Yes | QMessageBox.No, QMessageBox.No) == QMessageBox.Yes:
+                    for r in failed:
+                        try:
+                            shutil.rmtree(r.key) if r.is_dir and not os.path.islink(r.key) else os.remove(r.key)
+                        except OSError as exc:
+                            show_error(self, "Delete", exc)
             self.refresh()
             return
         if self.archive_meta and self.archive_meta.locked:
@@ -835,8 +1094,11 @@ class MainWindow(QMainWindow):
         if not ok or not new or new == r.name or "/" in new or "\\" in new:
             return
         if self.mode == "fs":
+            target = os.path.join(os.path.dirname(r.key), new)
             try:
-                os.rename(r.key, os.path.join(os.path.dirname(r.key), new))
+                if os.path.lexists(target) and not (os.path.exists(target) and os.path.samefile(target, r.key)):
+                    raise FileExistsError(errno.EEXIST, "A file or folder with this name already exists", new)
+                os.rename(r.key, target)
             except OSError as exc:
                 show_error(self, "Rename", exc)
             self.show_fs(self.fs_path, select=new)
@@ -1159,6 +1421,7 @@ class MainWindow(QMainWindow):
     def cmd_help(self):
         text = (
             "<h3>Keyboard shortcuts</h3><table cellpadding=3>"
+            "<tr><td><b>Enter</b></td><td>Open the file, folder or archive</td></tr>"
             "<tr><td><b>Alt+A</b></td><td>Add files to archive</td></tr>"
             "<tr><td><b>Alt+E</b></td><td>Extract to a chosen folder</td></tr>"
             "<tr><td><b>Alt+W</b></td><td>Extract without confirmation</td></tr>"
@@ -1178,6 +1441,7 @@ class MainWindow(QMainWindow):
             "<tr><td><b>Ctrl+T</b></td><td>Folder tree</td></tr>"
             "<tr><td><b>Backspace</b></td><td>Up one level</td></tr></table>"
             "<h3>Tips</h3><ul><li>Drag files onto the window to add them to the open archive.</li>"
+            "<li>Drag files onto a folder in the list or tree to copy or move them, or onto an archive to add them.</li>"
             "<li>Drag files out of an archive into Explorer to extract them.</li>"
             "<li>Edit a file from an archive in any program; OpenRAR offers to update the archive.</li>"
             "<li>Command line: <code>OpenRAR.exe a -p -v700m backup.7z C:\\Data</code> "
@@ -1202,7 +1466,12 @@ class MainWindow(QMainWindow):
         m.exec(self.view.viewport().mapToGlobal(pos))
 
     # ================================================================ shutdown
+    def discard(self):
+        """For windows that were never shown (Explorer commands): remove the temporary folder."""
+        shutil.rmtree(self.temp_root, ignore_errors=True)
+
     def closeEvent(self, ev):
+        self._save_nested()
         self._save_columns()
         self.s["window_geometry"] = bytes(self.saveGeometry()).hex()
         self.s.save()
@@ -1211,6 +1480,24 @@ class MainWindow(QMainWindow):
 
 
 # ==================================================================== helpers
+def _to_trash(path: str) -> bool:
+    r = QFile.moveToTrash(path)
+    return bool(r[0] if isinstance(r, tuple) else r)
+
+
+def _password_fits(path: str, password: str) -> bool:
+    h = open_archive(path, password)
+    try:
+        locked = [e for e in h.entries() if e.encrypted and not e.is_dir and e.size]
+        if locked:
+            h.read_bytes(min(locked, key=lambda e: e.size).name)
+        return True
+    except (BadPassword, PasswordRequired, CorruptArchive):
+        return False
+    finally:
+        h.close()
+
+
 def _tree_size(paths):
     files = dirs = total = 0
     for p in paths:

@@ -193,9 +193,10 @@ fun FilesScreen(vm: MainViewModel, snackbar: SnackbarHostState, onRequestAccess:
             )
         },
         floatingActionButton = {
+            // screen readers get the icon's description, not the text
             if (selecting) ExtendedFloatingActionButton(
                 onClick = { vm.createArchiveDialog() },
-                icon = { Icon(Icons.Outlined.Archive, null) },
+                icon = { Icon(Icons.Outlined.Archive, "Compress") },
                 text = { Text("Compress") },
             )
         },
@@ -298,7 +299,7 @@ fun ArchiveScreen(vm: MainViewModel, snackbar: SnackbarHostState) {
         floatingActionButton = {
             ExtendedFloatingActionButton(
                 onClick = { vm.extractDialog() },
-                icon = { Icon(Icons.Outlined.Unarchive, null) },
+                icon = { Icon(Icons.Outlined.Unarchive, if (selecting) "Extract selected" else "Extract") },
                 text = { Text(if (selecting) "Extract selected" else "Extract") },
             )
         },

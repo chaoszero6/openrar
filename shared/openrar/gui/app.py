@@ -5,7 +5,7 @@ import os
 import sys
 import time
 
-from PySide6.QtCore import QByteArray, QDir, QLockFile
+from PySide6.QtCore import QByteArray, QDir, QLockFile, QObject, Signal
 from PySide6.QtGui import QIcon
 from PySide6.QtNetwork import QLocalServer, QLocalSocket
 from PySide6.QtWidgets import QApplication, QMessageBox
@@ -43,27 +43,104 @@ def _app() -> QApplication:
 _ACK = b"OK"
 
 
-def _collect(kind: str, items: list[str], quiet_ms: int = 1000, give_up_ms: int = 20000) -> list[str] | None:
-    """Explorer starts one process per selected file. One becomes the collector; the others hand over
-    their file and exit (returning None).
+class Collector(QObject):
+    """Explorer starts one process per selected file. One of them becomes the collector; the others hand over
+    their file and exit.
 
     A lock file decides who collects: "nobody is listening, so I will" is not atomic, and Windows lets
     several processes listen on the same pipe name. A process only exits once the collector has confirmed
-    receipt; otherwise it tries again, becoming the next collector if the previous one has finished."""
-    name = f"OpenRAR-{kind}-{os.environ.get('USERNAME') or os.environ.get('USER') or 'user'}"
-    lock = QLockFile(os.path.join(QDir.tempPath(), name + ".lock"))
-    lock.setStaleLockTime(0)          # only a dead owner makes the lock stale, not its age
-    deadline = time.monotonic() + give_up_ms / 1000
-    while not lock.tryLock(0):
-        if _hand_over(name, items):
-            return None
-        if time.monotonic() > deadline:
-            return items              # a second window is better than silently dropping files
-        time.sleep(0.05)
-    try:
-        return _receive(name, items, quiet_ms)
-    finally:
-        lock.unlock()
+    receipt; otherwise it tries again, becoming the next collector if the previous one has finished.
+
+    Processes can start seconds apart on a slow or busy PC (virus scanners check each one), so no fixed waiting
+    time is enough. The collector keeps listening while its window is open, until finish() is called."""
+
+    arrived = Signal(list)
+
+    def __init__(self, name: str, items: list[str], lock: QLockFile):
+        super().__init__()
+        self._items = dict.fromkeys(items)       # ordered, without duplicates
+        self._lock = lock
+        self._last = time.monotonic()
+        self._server = QLocalServer(self)
+        QLocalServer.removeServer(name)          # leftover socket of a crashed collector (Unix)
+        self._server.newConnection.connect(self._receive)
+        self._server.listen(name)
+
+    @classmethod
+    def start(cls, kind: str, items: list[str], quiet_ms: int = 1000, give_up_ms: int = 20000):
+        """Returns the collector, or None when another process has taken over our files."""
+        name = f"OpenRAR-{kind}-{os.environ.get('USERNAME') or os.environ.get('USER') or 'user'}"
+        lock = QLockFile(os.path.join(QDir.tempPath(), name + ".lock"))
+        lock.setStaleLockTime(0)          # only a dead owner makes the lock stale, not its age
+        deadline = time.monotonic() + give_up_ms / 1000
+        while not lock.tryLock(0):
+            if _hand_over(name, items):
+                return None
+            if time.monotonic() > deadline:      # a second window is better than silently dropping files
+                return cls(f"{name}-{os.getpid()}", items, None)
+            time.sleep(0.05)
+        c = cls(name, items, lock)
+        c.wait_quiet(quiet_ms)
+        return c
+
+    @property
+    def items(self) -> list[str]:
+        return list(self._items)
+
+    def wait_quiet(self, quiet_ms: int):
+        """Collect until no file has arrived for `quiet_ms`."""
+        while (left := self._last + quiet_ms / 1000 - time.monotonic()) > 0:
+            if not self._server.isListening():
+                return
+            self._server.waitForNewConnection(max(1, int(left * 1000)))
+            self._receive()
+
+    def _receive(self):
+        while self._server.hasPendingConnections():
+            conn = self._server.nextPendingConnection()
+            data = bytes(conn.readAll())
+            while not data.endswith(b"\0") and conn.waitForReadyRead(2000):
+                data += bytes(conn.readAll())
+            if data.endswith(b"\0"):
+                new = [x for x in data[:-1].decode("utf-8").split("\n") if x and x not in self._items]
+                self._items.update(dict.fromkeys(new))
+                conn.write(QByteArray(_ACK))
+                conn.flush()
+                conn.waitForDisconnected(1000)   # closing first could discard the reply on Windows
+                self._last = time.monotonic()    # more may still be coming
+                if new:
+                    self.arrived.emit(new)
+            conn.close()
+
+    def finish(self, quiet_ms: int = 0):
+        """Stop listening. A process that comes later becomes the next collector."""
+        self.wait_quiet(quiet_ms)
+        self._receive()
+        self._server.close()
+        if self._lock:
+            self._lock.unlock()
+            self._lock = None
+
+
+def _collect(kind: str, items: list[str], quiet_ms: int = 1000, give_up_ms: int = 20000) -> list[str] | None:
+    c = Collector.start(kind, items, quiet_ms, give_up_ms)
+    if c is None:
+        return None
+    c.finish()
+    return c.items
+
+
+def _in_rounds(c: Collector, work) -> int:
+    """Commands without a window: run `work` on the collected files, then again on those that arrived meanwhile."""
+    done: set[str] = set()
+    code = 0
+    while todo := [i for i in c.items if i not in done]:
+        done.update(todo)
+        code = work(todo) or code
+        c.wait_quiet(300)
+        c._receive()
+    c.finish()
+    return code
 
 
 def _hand_over(name: str, items: list[str]) -> bool:
@@ -79,32 +156,6 @@ def _hand_over(name: str, items: list[str]) -> bool:
         reply += bytes(sock.readAll())
     sock.disconnectFromServer()
     return reply == _ACK
-
-
-def _receive(name: str, items: list[str], quiet_ms: int) -> list[str]:
-    """Collect handed-over files until none have arrived for `quiet_ms`."""
-    server = QLocalServer()
-    QLocalServer.removeServer(name)   # leftover socket of a crashed collector (Unix)
-    if not server.listen(name):
-        return items
-    collected = dict.fromkeys(items)  # ordered, without duplicates
-    deadline = time.monotonic() + quiet_ms / 1000
-    while (left := deadline - time.monotonic()) > 0:
-        server.waitForNewConnection(max(1, int(left * 1000)))
-        while server.hasPendingConnections():
-            conn = server.nextPendingConnection()
-            data = bytes(conn.readAll())
-            while not data.endswith(b"\0") and conn.waitForReadyRead(2000):
-                data += bytes(conn.readAll())
-            if data.endswith(b"\0"):
-                collected.update(dict.fromkeys(x for x in data[:-1].decode("utf-8").split("\n") if x))
-                conn.write(QByteArray(_ACK))
-                conn.flush()
-                conn.waitForDisconnected(1000)   # closing first could discard the reply on Windows
-                deadline = time.monotonic() + quiet_ms / 1000       # more may still be coming
-            conn.close()
-    server.close()
-    return list(collected)
 
 
 # --------------------------------------------------------------------------- entry points
@@ -126,22 +177,25 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if argv and argv[0] in BATCH_COMMANDS:
         _app()
-        items = _collect(argv[0].strip("-"), [os.path.abspath(a) for a in argv[1:]])
-        if items is None:
+        c = Collector.start(argv[0].strip("-"), [os.path.abspath(a) for a in argv[1:]])
+        if c is None:
             return 0
         cmd, sw = BATCH_COMMANDS[argv[0]]
-        return run_batch_with_gui(cmd, sw, [i for i in items if os.path.isfile(i)])
+        return _in_rounds(c, lambda items: run_batch_with_gui(cmd, sw, [i for i in items if os.path.isfile(i)]))
     app = _app()
     from .main_window import MainWindow
 
     if argv and argv[0] in ("--add-dialog", "--add-quick", "--extract-dialog"):
         mode, items = argv[0], [os.path.abspath(a) for a in argv[1:]]
-        items = _collect(mode.strip("-"), items)
-        if items is None:
+        if not items:
+            return 2
+        c = Collector.start(mode.strip("-"), items)
+        if c is None:
             return 0
-        win = MainWindow(settings(), start_path=os.path.dirname(items[0]) if items else None)
+        items = c.items
+        win = MainWindow(settings(), start_path=os.path.dirname(items[0]))
         if mode == "--add-dialog":
-            win.add_dialog(items)
+            win.add_dialog(items, collector=c)
         elif mode == "--add-quick":
             from ..core import operations as ops
             from ..core.model import CreateOptions
@@ -151,9 +205,12 @@ def main(argv: list[str] | None = None) -> int:
             fmt = s["default_format"] or "zip"
             dest = default_archive_name(items, fmt)
             opts = CreateOptions(format=fmt, level=s["default_level"])
-            run_task(None, f"Creating {os.path.basename(dest)}", lambda r, ui: ops.create(dest, items, opts, r, ui))
+            # files that arrive while it runs are added to the same archive
+            _in_rounds(c, lambda todo: run_task(None, f"Creating {os.path.basename(dest)}",
+                                                lambda r, ui: ops.create(dest, todo, opts, r, ui)) and None)
         else:
-            win.extract_dialog([i for i in items if os.path.isfile(i)])
+            win.extract_dialog([i for i in items if os.path.isfile(i)], collector=c)
+        win.discard()
         settings().save()
         return 0
 

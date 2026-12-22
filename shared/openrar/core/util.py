@@ -1,6 +1,7 @@
 """Filesystem and path helpers."""
 from __future__ import annotations
 
+import errno
 import fnmatch
 import os
 import posixpath
@@ -99,7 +100,7 @@ def gather_sources(paths: Iterable[str], store_paths: str = "relative",
     """
     exclude = [e for e in exclude if e.strip()]
     out: list[tuple[str, str, bool]] = []
-    seen: set[str] = set()
+    seen: dict[str, str] = {}              # arcname -> the file or folder stored under it
 
     def arcname_for(abs_path: str, root_parent: str) -> str:
         if store_paths == "none":
@@ -111,9 +112,13 @@ def gather_sources(paths: Iterable[str], store_paths: str = "relative",
 
     def add(abs_path: str, arc: str, is_dir: bool):
         arc = normalize_arcname(arc)
-        if not arc or arc in seen or matches_any(arc, exclude):
+        if not arc or matches_any(arc, exclude):
             return
-        seen.add(arc)
+        if arc in seen:
+            if is_dir or same_path(seen[arc], abs_path):
+                return                     # folders merge; the same file was selected twice
+            arc = _unused_arcname(arc, seen)   # another file with the same name: keep both
+        seen[arc] = abs_path
         out.append((abs_path, arc, is_dir))
 
     for src in paths:
@@ -137,8 +142,20 @@ def gather_sources(paths: Iterable[str], store_paths: str = "relative",
         elif os.path.exists(src):
             add(src, arcname_for(src, parent), False)
         else:
-            raise FileNotFoundError(src)
+            raise FileNotFoundError(errno.ENOENT, "File not found", src)
     return out
+
+
+def same_path(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))
+
+
+def _unused_arcname(arc: str, used) -> str:
+    root, ext = posixpath.splitext(arc)
+    i = 1
+    while f"{root} ({i}){ext}" in used:
+        i += 1
+    return f"{root} ({i}){ext}"
 
 
 def file_mtime(path: str) -> datetime:
@@ -155,7 +172,21 @@ def default_archive_name(paths: list[str], ext: str) -> str:
     else:
         parent = os.path.dirname(paths[0])
         base = os.path.basename(parent) or "Archive"
-    return os.path.join(parent, f"{base or 'Archive'}.{ext}")
+    dest = os.path.join(parent, f"{base or 'Archive'}.{ext}")
+    # packing "a.zip" must not suggest "a.zip" again: that would mean adding the archive to itself
+    return unique_path(dest) if any(same_path(dest, p) for p in paths) else dest
+
+
+# extensions the Add dialog recognises as "this name already says what kind of archive it is"
+KNOWN_EXTENSIONS = (".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tgz", ".tbz2", ".txz", ".tzst", ".zip", ".7z",
+                    ".tar", ".exe", ".run", ".cbz", ".cb7", ".jar", ".apk", ".epub", ".docx", ".xlsx", ".pptx",
+                    ".odt", ".ods", ".odp", ".xpi", ".whl")
+
+
+def archive_extension(path: str) -> str:
+    """The archive extension of `path` ('.tar.gz', '.zip', ...) or '' ('notes.v2' has none)."""
+    low = os.path.basename(path).lower()
+    return next((path[-len(e):] for e in KNOWN_EXTENSIONS if low.endswith(e) and len(low) > len(e)), "")
 
 
 def strip_archive_ext(path: str) -> str:

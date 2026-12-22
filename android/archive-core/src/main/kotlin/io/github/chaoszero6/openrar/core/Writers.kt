@@ -33,11 +33,19 @@ object ArchiveWriter {
     /** Folders are added with their contents; names are relative to each source's parent folder. */
     fun gather(sources: List<File>): List<SourceItem> {
         val out = mutableListOf<SourceItem>()
-        val seen = HashSet<String>()
-        fun add(f: File, name: String) {
-            if (!seen.add(name)) return
+        val seen = HashMap<String, File>()
+        fun add(f: File, wanted: String) {
+            var name = wanted
+            val other = seen[name]
+            if (other != null && !(f.isDirectory && other.isDirectory)) {
+                if (other == f) return                     // the same file was selected twice
+                var i = 1                                   // another file with the same name: keep both
+                while (Paths.numbered(wanted, i) in seen) i++
+                name = Paths.numbered(wanted, i)
+            }
+            seen.putIfAbsent(name, f)
             if (f.isDirectory) {
-                out.add(SourceItem(f, name, true))
+                if (other == null) out.add(SourceItem(f, name, true))
                 f.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { c ->
                     if (!java.nio.file.Files.isSymbolicLink(c.toPath())) add(c, "$name/${c.name}")
                 }
@@ -56,6 +64,7 @@ object ArchiveWriter {
         }
         val items = gather(sources).filter { it.file.absoluteFile != dest.absoluteFile }
         if (items.isEmpty()) throw ArchiveException("Nothing to add")
+        val before = snapshot(items)
         progress.total(items.filter { !it.isDirectory }.sumOf { it.file.length() })
         dest.parentFile?.mkdirs()
         val tmp = File(dest.parentFile, dest.name + ".openrar-tmp")
@@ -80,17 +89,37 @@ object ArchiveWriter {
             }
         }
         val outputs = if (split != null) split.paths else {
-            if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) throw ArchiveException("Cannot write ${dest.name}")
+            if (!tmp.renameTo(dest) && !(dest.delete() && tmp.renameTo(dest))) {
+                tmp.delete()
+                throw ArchiveException("Cannot write ${dest.name}")
+            }
             listOf(dest)
         }
+        finish(outputs, items, before, opts, progress)
+        return outputs
+    }
+
+    internal fun snapshot(items: List<SourceItem>): Map<File, Pair<Long, Long>> =
+        items.filter { !it.isDirectory }.associate { it.file to (it.file.length() to it.file.lastModified()) }
+
+    /** "Test afterwards" and "delete the files", for new archives and for files added to an existing one. */
+    internal fun finish(outputs: List<File>, items: List<SourceItem>, before: Map<File, Pair<Long, Long>>,
+                        opts: CreateOptions, progress: Progress) {
         if (opts.testAfter) {
             progress.file("Testing archive")
             val errs = Archives.open(outputs.first(), opts.password).use { it.test(progress) }
             if (errs.isNotEmpty()) throw ArchiveException("Test after archiving failed; source files were kept.\n" + errs.joinToString("\n"))
         }
-        if (opts.deleteSources) sources.forEach { if (it.absoluteFile != dest.absoluteFile) it.deleteRecursively() }
-        return outputs
+        if (!opts.deleteSources) return
+        // only what is in the archive: a file that changed or appeared meanwhile stays, and so does its folder
+        val kept = items.filter { !it.isDirectory }.filter { i ->
+            (i.file.length() to i.file.lastModified()) != before[i.file] || (!i.file.delete() && i.file.exists())
+        }
+        items.filter { it.isDirectory }.sortedByDescending { it.file.path.length }.forEach { it.file.delete() }
+        if (kept.isNotEmpty()) {
+            progress.message("The archive was created, but these files could not be deleted or changed meanwhile:\n" +
+                kept.take(20).joinToString("\n") { it.name } + if (kept.size > 20) "\n…" else "")
+        }
     }
 
     private fun copyFile(f: File, out: OutputStream, progress: Progress) {
@@ -226,6 +255,8 @@ object ZipEditor {
         val old = Paths.normalize(path)
         val target = (if (old.contains('/')) old.substringBeforeLast('/') + "/" else "") + newName
         open(archive, null).use { zip ->
+            if (target != old && headersUnder(zip, listOf(target)).isNotEmpty())
+                throw ArchiveException("\"$newName\" already exists in the archive")
             val map = LinkedHashMap<String, String>()
             for (n in headersUnder(zip, listOf(old))) {
                 val p = Paths.normalize(n)
@@ -237,8 +268,10 @@ object ZipEditor {
 
     /** Add files or folders under `folder` ("" = archive root). Encrypts them when a password is given. */
     fun add(archive: File, sources: List<File>, folder: String = "", password: CharArray? = null, level: Int = 3,
-            progress: Progress = Progress.NONE) {
-        val items = ArchiveWriter.gather(sources)
+            progress: Progress = Progress.NONE, deleteSources: Boolean = false, testAfter: Boolean = false) {
+        val items = ArchiveWriter.gather(sources).filter { it.file.absoluteFile != archive.absoluteFile }
+        if (items.isEmpty()) throw ArchiveException("Nothing to add")
+        val before = ArchiveWriter.snapshot(items)
         progress.total(items.filter { !it.isDirectory }.sumOf { it.file.length() })
         open(archive, password).use { zip ->
             val prefix = Paths.normalize(folder).let { if (it.isEmpty()) "" else "$it/" }
@@ -263,6 +296,8 @@ object ZipEditor {
                 }
             }
         }
+        ArchiveWriter.finish(listOf(archive), items, before,
+            CreateOptions(password = password, deleteSources = deleteSources, testAfter = testAfter), progress)
     }
 }
 

@@ -161,7 +161,12 @@ class FileListModel(QAbstractTableModel):
     def sort(self, column, order=Qt.AscendingOrder):
         self.sort_col, self.sort_order = column, order
         self.layoutAboutToBeChanged.emit()
+        # the selection is stored as row numbers: move it along with the files, or it ends up on other files
+        old = self.persistentIndexList()
+        moved = [(self.rows[i.row()], i.column()) for i in old]
         self._sort()
+        at = {id(r): n for n, r in enumerate(self.rows)}
+        self.changePersistentIndexList(old, [self.index(at[id(r)], c) for r, c in moved])
         self.layoutChanged.emit()
 
     def _sort(self):

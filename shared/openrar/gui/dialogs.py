@@ -11,7 +11,7 @@ from PySide6.QtWidgets import (QButtonGroup, QCheckBox, QComboBox, QDialog, QDia
                                QRadioButton, QTabWidget, QTreeView, QVBoxLayout, QWidget)
 
 from ..core.model import CreateOptions, Entry, ExtractOptions
-from ..core.util import default_archive_name, human_size, parse_size
+from ..core.util import archive_extension, default_archive_name, human_size, parse_size, same_path
 from ..core.writers import FORMATS, LEVEL_NAMES, METHODS
 from . import icons
 
@@ -218,7 +218,8 @@ class AddDialog(QDialog):
         self.setWindowIcon(icons.icon("add"))
         self.resize(620, 560)
         self.settings = settings
-        self.files = files
+        self.files = list(files)
+        self.existing = existing           # adding to this archive: its name and format stay as they are
         self.password = ""
         self.encrypt_names = False
         fmt = (settings["default_format"] if settings else "zip") or "zip"
@@ -234,7 +235,9 @@ class AddDialog(QDialog):
         gl = QVBoxLayout(g)
         self.name = QComboBox()
         self.name.setEditable(True)
-        self.name.setCurrentText(archive or default_archive_name(files, fmt) if files else archive)
+        self._auto_name = "" if archive or not files else default_archive_name(files, fmt)
+        self.name.setCurrentText(archive or self._auto_name)
+        self.name.lineEdit().editingFinished.connect(self._format_from_name)
         browse = QPushButton("Browse...")
         browse.clicked.connect(self._browse)
         row = QHBoxLayout()
@@ -242,6 +245,9 @@ class AddDialog(QDialog):
         row.addWidget(browse)
         gl.addWidget(QLabel("Archive name:"))
         gl.addLayout(row)
+        self.count_label = QLabel()
+        self.count_label.setObjectName("muted")
+        gl.addWidget(self.count_label)
 
         cols = QHBoxLayout()
         left = QVBoxLayout()
@@ -314,6 +320,7 @@ class AddDialog(QDialog):
         flay.addWidget(QLabel("Files to add:"))
         self.files_edit = QPlainTextEdit("\n".join(files))
         self.files_edit.setMaximumHeight(110)
+        self.files_edit.textChanged.connect(self._update_count)
         flay.addWidget(self.files_edit)
         addf = QHBoxLayout()
         b1 = QPushButton("Add files...")
@@ -398,10 +405,41 @@ class AddDialog(QDialog):
         self.sfx_kind.currentIndexChanged.connect(self._fmt_changed)
         self.level.currentIndexChanged.connect(self._fmt_changed)
         self._fmt_changed()
+        self._update_count()
         if existing:
             self.update_mode.setCurrentIndex(0)
+            for w in (fbox, self.volume, self.opt_sfx, self.opt_separate):
+                w.setEnabled(False)
 
     # ---- helpers
+    def _update_count(self):
+        names = [os.path.basename(f.rstrip("\\/")) or f for f in self.source_files()]
+        text = f"{len(names)} item(s) to add: " + ", ".join(names[:6]) + (", ..." if len(names) > 6 else "")
+        self.count_label.setText(self.count_label.fontMetrics().elidedText(text, Qt.ElideRight, 570))
+
+    def add_sources(self, paths: list[str]):
+        """More files selected in Explorer arrived after the window opened."""
+        have = self.source_files()
+        new = [p for p in paths if not any(same_path(p, h) for h in have)]
+        if not new:
+            return
+        self.files_edit.setPlainText("\n".join(have + new))
+        self.files = have + new
+        if self._auto_name and self.name.currentText() == self._auto_name:      # not edited by the user
+            self._auto_name = default_archive_name(self.files, self.fmt())
+            self.name.setCurrentText(self._auto_name)
+
+    def _format_from_name(self):
+        """Typing "backup.7z" selects the 7Z format."""
+        ext = archive_extension(self.name.currentText().strip()).lower()
+        from ..core.writers import format_from_path
+        if ext and not self.existing and not self.opt_sfx.isChecked() and ext not in (".exe", ".run"):
+            fmt = format_from_path("x" + ext)
+            if fmt != self.fmt():
+                name = self.name.currentText().strip()
+                self._select_format(fmt)
+                self.name.setCurrentText(name)
+
     def fmt(self) -> str:
         b = self.fmt_group.checkedButton()
         return b.property("fmt") if b else "zip"
@@ -432,13 +470,20 @@ class AddDialog(QDialog):
         if hasattr(self, "pw_label"):
             self._pw_label()
         self.tabs.setTabEnabled(3, sfx)
-        self.volume.setEnabled(not sfx)
+        self.volume.setEnabled(not sfx and not self.existing)
         name = self.name.currentText().strip()
-        if name:
-            from ..core.util import strip_archive_ext
-            base = strip_archive_ext(name)
+        if name and not self.existing:
+            auto = name == self._auto_name
+            base = name[:len(name) - len(archive_extension(name))]
             from ..core.operations import sfx_extension
-            self.name.setCurrentText(base + ("." + sfx_extension(kind) if sfx else "." + fmt))
+            from ..core.writers import format_from_path
+            ext = "." + (sfx_extension(kind) if sfx else fmt)
+            old = archive_extension(name)
+            if not old or sfx or old.lower() in (".exe", ".run") or format_from_path(name) != fmt:
+                name = base + ext              # "x.tgz" stays as typed while the format is TAR.GZ
+            self.name.setCurrentText(name)
+            if auto:
+                self._auto_name = name
         if sfx and self.password:
             self.password = ""
             self._pw_label()
@@ -498,9 +543,19 @@ class AddDialog(QDialog):
 
     def _ok(self):
         if not self.archive_path():
+            QMessageBox.warning(self, "Add", "Enter a name for the archive.")
             return
-        if not self.source_files():
+        self._format_from_name()
+        if os.path.isdir(self.archive_path()):
+            QMessageBox.warning(self, "Add", f"This is a folder, not an archive name:\n{self.archive_path()}")
+            return
+        files = self.source_files()
+        if not files:
             QMessageBox.warning(self, "Add", "No files to add.")
+            return
+        missing = [f for f in files if not os.path.lexists(f)]
+        if missing:
+            QMessageBox.warning(self, "Add", "These files do not exist:\n" + "\n".join(missing[:10]))
             return
         vol = self.volume.currentData() if self.volume.currentText() == self.volume.itemText(self.volume.currentIndex()) \
             else self.volume.currentText()
@@ -512,10 +567,20 @@ class AddDialog(QDialog):
         self.accept()
 
     def archive_path(self) -> str:
-        return os.path.abspath(self.name.currentText().strip()) if self.name.currentText().strip() else ""
+        name = self.name.currentText().strip()
+        if not name:
+            return ""
+        if not os.path.isabs(name) and self.source_files():      # "backup": next to the files, not in the
+            name = os.path.join(os.path.dirname(os.path.abspath(self.source_files()[0])), name)   # current folder
+        path = os.path.abspath(name)
+        if not self.existing and not archive_extension(path) and not os.path.exists(path):
+            from ..core.operations import sfx_extension
+            path += "." + (sfx_extension(self.sfx_kind.currentData()) if self.opt_sfx.isChecked() else self.fmt())
+        return path
 
     def source_files(self) -> list[str]:
-        return [ln.strip() for ln in self.files_edit.toPlainText().splitlines() if ln.strip()]
+        lines = [ln for ln in self.files_edit.toPlainText().split("\n") if ln.strip()]
+        return [ln if os.path.lexists(ln) else ln.strip().strip('"') for ln in lines]
 
     def options(self) -> CreateOptions:
         vol_text = self.volume.currentText()
@@ -609,6 +674,7 @@ class ExtractDialog(QDialog):
         left.addStretch()
         body.addLayout(left, 2)
 
+        self._default = default
         self.fs = QFileSystemModel(self)
         self.fs.setFilter(QDir.AllDirs | QDir.NoDotAndDotDot | QDir.Drives)
         self.fs.setRootPath("")
@@ -624,9 +690,29 @@ class ExtractDialog(QDialog):
         body.addWidget(self.tree, 3)
         lay.addLayout(body)
         bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        bb.accepted.connect(self.accept)
+        bb.accepted.connect(self._ok)
         bb.rejected.connect(self.reject)
         lay.addWidget(bb)
+
+    def add_archives(self, paths: list[str]):
+        """More archives selected in Explorer arrived after the window opened."""
+        new = [p for p in paths if p not in self.archives]
+        self.archives = self.archives + new
+        if new:
+            self.subfolders.setChecked(True)
+
+    def _ok(self):
+        dest = self.dest.currentText().strip()
+        if not dest:
+            QMessageBox.warning(self, "Extract", "Enter a destination folder.")
+            return
+        if not os.path.isabs(dest):             # relative to the default folder, not to the program's own folder
+            dest = os.path.join(self._default, dest)
+            self.dest.setCurrentText(dest)
+        if os.path.isfile(dest):
+            QMessageBox.warning(self, "Extract", f"This is a file, not a folder:\n{dest}")
+            return
+        self.accept()
 
     def _default_dest(self):
         if not self.archives:
@@ -638,7 +724,11 @@ class ExtractDialog(QDialog):
         name, ok = QInputDialog.getText(self, "New folder", "Folder name:")
         if ok and name:
             p = os.path.join(self.dest.currentText(), name)
-            os.makedirs(p, exist_ok=True)
+            try:
+                os.makedirs(p, exist_ok=True)
+            except OSError as exc:
+                QMessageBox.warning(self, "New folder", str(exc))
+                return
             self.dest.setCurrentText(p)
 
     def overwrite(self):

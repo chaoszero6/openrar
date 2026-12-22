@@ -48,6 +48,8 @@ interface Progress {
     fun total(bytes: Long) {}
     fun file(name: String) {}
     fun advance(bytes: Long) {}
+    /** Something the user should know although the operation succeeded. */
+    fun message(text: String) {}
     val isCancelled: Boolean get() = false
 
     fun check() {

@@ -65,7 +65,8 @@ sealed interface Dialog {
     data class Overwrite(val target: File, val entry: ArchiveEntry, val answer: CompletableDeferred<OverwriteAnswer>) : Dialog
     data class Extract(val selection: List<String>?, val here: File, val subfolder: File, val useSubfolder: Boolean,
                        val stripPrefix: String) : Dialog
-    data class Create(val sources: List<File>, val destDir: File, val defaultName: String) : Dialog
+    /** `received`: copies of files shared by another app, so there are no originals to delete. */
+    data class Create(val sources: List<File>, val destDir: File, val defaultName: String, val received: Boolean) : Dialog
     data class Info(val name: String, val info: ArchiveInfo) : Dialog
     data class Message(val title: String, val text: String) : Dialog
     data class Confirm(val title: String, val text: String, val confirm: String, val onConfirm: () -> Unit) : Dialog
@@ -149,10 +150,12 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (items.isEmpty()) return
         dialog = Dialog.Confirm("Delete ${items.size} item(s)?", items.joinToString("\n") { it.name }.take(600), "Delete") {
             runTask("Deleting") {
-                items.forEach { it.deleteRecursively() }
+                val failed = items.filter { !it.deleteRecursively() }
                 withContext(Dispatchers.Main) {
                     selectedFiles.clear()
                     refresh()
+                    if (failed.isNotEmpty()) dialog = Dialog.Message("Delete", "Could not delete:\n" +
+                        failed.joinToString("\n") { it.name }.take(600))
                 }
             }
         }
@@ -161,7 +164,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     fun renameFile(f: File) {
         dialog = Dialog.Rename("Rename", f.name) { name ->
             val t = File(f.parentFile, name.trim())
-            if (name.isBlank() || name.contains('/') || t.exists() || !f.renameTo(t)) toast("Cannot rename to \"$name\"")
+            // "a.txt" to "A.txt" is the same file on shared storage, which ignores case
+            val taken = t.exists() && !runCatching { java.nio.file.Files.isSameFile(f.toPath(), t.toPath()) }.getOrDefault(false)
+            if (name.isBlank() || name.contains('/') || taken || !f.renameTo(t)) toast("Cannot rename to \"$name\"")
             selectedFiles.clear()
             refresh()
         }
@@ -169,15 +174,17 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     fun createArchiveDialog(sources: List<File> = selectedFiles.toList(), destDir: File = dir) {
         if (sources.isEmpty()) return
-        val base = if (sources.size == 1) Paths.stripArchiveExtension(sources[0].name).ifEmpty { sources[0].name }
-        else (sources[0].parentFile?.name ?: "archive")
-        dialog = Dialog.Create(sources, destDir, base)
+        val received = sources.all { it.absolutePath.startsWith(ctx.cacheDir.absolutePath) }
+        val parent = sources[0].parentFile
+        // the storage root is called "0" and received files are in a numbered cache folder: not useful names
+        val folderName = parent?.takeIf { p -> !received && Storage.roots(ctx).none { it.dir == p } }?.name
+        dialog = Dialog.Create(sources, destDir, Paths.suggestArchiveName(sources, destDir, folderName), received)
     }
 
     fun create(sources: List<File>, dest: File, opts: CreateOptions, addToExisting: Boolean) {
         runTask("Creating ${dest.name}") { p ->
             val outs = if (addToExisting) {
-                ZipEditor.add(dest, sources, "", opts.password, opts.level, p)
+                ZipEditor.add(dest, sources, "", opts.password, opts.level, p, opts.deleteSources, opts.testAfter)
                 listOf(dest)
             } else ArchiveWriter.create(dest, sources, opts, p)
             withContext(Dispatchers.Main) {
@@ -398,7 +405,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     private fun importAndCompress(uris: List<Uri>) {
         runTask("Receiving ${uris.size} file(s)", determinate = false) {
             val folder = "shared/${SystemClock.elapsedRealtime()}"
-            val files = uris.map { Storage.copyToCache(ctx, it, folder) }
+            val files = uris.map { Storage.copyToCache(ctx, it, folder, unique = true) }
             withContext(Dispatchers.Main) { createArchiveDialog(files, Storage.downloads()) }
         }
     }
@@ -411,6 +418,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         }
         val t = TaskState(title, determinate)
         task = t
+        val notes = mutableListOf<String>()
         val progress = object : Progress {
             private var last = 0L
             private var done = 0L
@@ -422,6 +430,10 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
             override fun file(name: String) {
                 t.file = name
+            }
+
+            override fun message(text: String) {
+                notes.add(text)
             }
 
             override fun advance(bytes: Long) {
@@ -438,6 +450,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch(worker) {
             try {
                 block(progress)
+                if (notes.isNotEmpty()) withContext(Dispatchers.Main) { dialog = Dialog.Message(title, notes.joinToString("\n\n")) }
             } catch (e: CancelledException) {
                 messages.tryEmit(UiMessage("Cancelled"))
             } catch (e: ArchiveException) {

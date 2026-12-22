@@ -10,7 +10,7 @@ import threading
 import time
 import zlib
 
-from PySide6.QtCore import QThread, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QThread, Qt, QTimer, Signal
 from PySide6.QtGui import QFont
 from PySide6.QtWidgets import (QAbstractItemView, QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox,
                                QFileDialog, QFormLayout, QGroupBox, QHBoxLayout, QHeaderView, QInputDialog, QLabel,
@@ -228,6 +228,7 @@ class FindDialog(QDialog):
         self.results.setRootIsDecorated(False)
         self.results.header().setSectionResizeMode(0, QHeaderView.Stretch)
         self.results.itemDoubleClicked.connect(self._open)
+        self.results.installEventFilter(self)
         lay.addWidget(self.results)
         self.status = QLabel("")
         self.status.setObjectName("muted")
@@ -267,6 +268,19 @@ class FindDialog(QDialog):
     def _open(self, item):
         loc, name, kind = item.data(0, Qt.UserRole)
         self.open_location.emit(loc, name, kind)
+
+    def eventFilter(self, obj, ev):
+        if obj is self.results and ev.type() == QEvent.KeyPress and ev.key() in (Qt.Key_Return, Qt.Key_Enter):
+            if self.results.currentItem():
+                self._open(self.results.currentItem())
+            return True                    # not the dialog's default button, which would start a new search
+        return super().eventFilter(obj, ev)
+
+    def done(self, result):                # Esc, the close button and the application closing
+        if self.worker:
+            self.worker.stop.set()
+            self.worker.wait()
+        super().done(result)
 
     def closeEvent(self, ev):
         if self.worker:

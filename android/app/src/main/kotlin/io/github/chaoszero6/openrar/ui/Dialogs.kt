@@ -9,6 +9,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
@@ -29,15 +30,21 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.DialogProperties
@@ -73,49 +80,75 @@ fun DialogHost(vm: MainViewModel) {
             dismissButton = { TextButton(onClick = { vm.dismissDialog() }) { Text("Cancel") } },
         )
         is Dialog.Rename -> {
-            var name by remember(d) { mutableStateOf(d.current) }
+            // the name without its extension is selected, so typing replaces it
+            var field by remember(d) {
+                val end = d.current.lastIndexOf('.').takeIf { it > 0 } ?: d.current.length
+                mutableStateOf(TextFieldValue(d.current, TextRange(0, end)))
+            }
+            val name = field.text
+            val valid = name.isNotBlank() && name != d.current
+            fun ok() {
+                if (valid) {
+                    vm.dialog = null
+                    d.onRename(name)
+                }
+            }
             AlertDialog(
                 onDismissRequest = { vm.dismissDialog() }, title = { Text(d.title) },
-                text = { OutlinedTextField(name, { name = it }, singleLine = true, label = { Text("Name") }) },
-                confirmButton = {
-                    TextButton(enabled = name.isNotBlank() && name != d.current, onClick = { vm.dialog = null; d.onRename(name) }) { Text("OK") }
+                text = {
+                    OutlinedTextField(field, { field = it }, singleLine = true, label = { Text("Name") },
+                        modifier = Modifier.focusRequester(rememberFocus()),
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done), keyboardActions = KeyboardActions(onDone = { ok() }))
                 },
+                confirmButton = { TextButton(enabled = valid, onClick = { ok() }) { Text("OK") } },
                 dismissButton = { TextButton(onClick = { vm.dismissDialog() }) { Text("Cancel") } },
             )
         }
     }
 }
 
+/** Puts the cursor into a dialog's text field, so typing and Enter work at once. */
+@Composable
+private fun rememberFocus(): FocusRequester {
+    val r = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { r.requestFocus() } }
+    return r
+}
+
 @Composable
 private fun PasswordDialog(d: Dialog.Password, vm: MainViewModel) {
     var pw by remember(d) { mutableStateOf("") }
     var show by remember { mutableStateOf(false) }
+    fun ok() {
+        if (pw.isEmpty()) return
+        val r = pw.toCharArray()
+        vm.dialog = null
+        d.onResult(r)
+    }
     AlertDialog(
         onDismissRequest = { vm.dismissDialog() },
         title = { Text(if (d.wrong) "Wrong password" else "Enter password") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(if (d.wrong) "The password for ${d.name} is not correct. Try again." else "${d.name} is encrypted.")
-                PasswordField(pw, { pw = it }, "Password", show) { show = !show }
+                PasswordField(pw, { pw = it }, "Password", show, Modifier.focusRequester(rememberFocus()), ::ok) { show = !show }
             }
         },
         confirmButton = {
-            TextButton(enabled = pw.isNotEmpty(), onClick = {
-                val r = pw.toCharArray()
-                vm.dialog = null
-                d.onResult(r)
-            }) { Text("OK") }
+            TextButton(enabled = pw.isNotEmpty(), onClick = { ok() }) { Text("OK") }
         },
         dismissButton = { TextButton(onClick = { vm.dismissDialog() }) { Text("Cancel") } },
     )
 }
 
 @Composable
-private fun PasswordField(value: String, onChange: (String) -> Unit, label: String, show: Boolean, toggle: () -> Unit) {
+private fun PasswordField(value: String, onChange: (String) -> Unit, label: String, show: Boolean, modifier: Modifier = Modifier,
+                          onDone: (() -> Unit)? = null, toggle: () -> Unit) {
     OutlinedTextField(
-        value, onChange, singleLine = true, label = { Text(label) }, modifier = Modifier.fillMaxWidth(),
+        value, onChange, singleLine = true, label = { Text(label) }, modifier = modifier.fillMaxWidth(),
         visualTransformation = if (show) VisualTransformation.None else PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password, imeAction = ImeAction.Done),
+        keyboardActions = KeyboardActions(onDone = { onDone?.invoke() ?: defaultKeyboardAction(ImeAction.Done) }),
         trailingIcon = {
             IconButton(onClick = toggle) {
                 Icon(if (show) Icons.Outlined.VisibilityOff else Icons.Outlined.Visibility, if (show) "Hide" else "Show")
@@ -244,7 +277,7 @@ private fun CreateDialog(d: Dialog.Create, vm: MainViewModel) {
     var deleteAfter by remember(d) { mutableStateOf(false) }
     var testAfter by remember(d) { mutableStateOf(false) }
     var addToExisting by remember(d) { mutableStateOf(true) }
-    val fileName = "${name.trim()}.${format.extension}"
+    val fileName = name.trim().let { if (it.endsWith(".${format.extension}", ignoreCase = true)) it else "$it.${format.extension}" }
     val dest = File(d.destDir, fileName)
     val exists = dest.exists()
     val canAdd = exists && format == Format.ZIP && volume == 0L
@@ -271,7 +304,7 @@ private fun CreateDialog(d: Dialog.Create, vm: MainViewModel) {
                         color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
                 Check(testAfter, "Test the archive afterwards") { testAfter = it }
-                Check(deleteAfter, "Delete the files after archiving") { deleteAfter = it }
+                if (!d.received) Check(deleteAfter, "Delete the files after archiving") { deleteAfter = it }
                 if (exists) {
                     if (canAdd) Check(addToExisting, "Add to the existing $fileName") { addToExisting = it }
                     if (!canAdd || !addToExisting) Text("$fileName already exists and will be replaced.",
@@ -282,7 +315,7 @@ private fun CreateDialog(d: Dialog.Create, vm: MainViewModel) {
         confirmButton = {
             TextButton(enabled = name.isNotBlank() && !name.contains('/') && pwOk, onClick = {
                 val opts = CreateOptions(format, level, password.takeIf { it.isNotEmpty() && format.canEncrypt }?.toCharArray(),
-                    volume, deleteAfter, testAfter)
+                    volume, deleteAfter || d.received, testAfter)
                 vm.dialog = null
                 vm.create(d.sources, dest, opts, canAdd && addToExisting)
             }) { Text("Create") }

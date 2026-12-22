@@ -13,7 +13,7 @@ from .formats import (Handler, SevenZipHandler, TarHandler, ZipHandler, comment_
 from .model import (ArchiveError, ArchiveLocked, CorruptArchive, CreateOptions, ExtractOptions, Interaction,
                     Reporter, UnsupportedOperation)
 from .sink import DiskSink
-from .util import gather_sources, normalize_arcname, strip_archive_ext
+from .util import gather_sources, normalize_arcname, same_path, strip_archive_ext, unique_path
 from .volumes import VolumeWriter
 from .writers import SevenZipWriter, TarWriter, ZipWriter, format_from_path, make_writer
 
@@ -52,16 +52,41 @@ def _apply_renames(name: str, renames: dict[str, str]) -> str:
     return n
 
 
-def _rm_sources(sources):
+def _stat_key(path: str):
+    try:
+        st = os.stat(path)
+        return st.st_size, st.st_mtime_ns
+    except OSError:
+        return None
+
+
+def _rm_sources(sources, before: dict, reporter: Reporter):
+    """Delete archived files. Files that changed since they were packed stay, folders go only when empty."""
+    kept = []
     for abs_path, _arc, is_dir in sources:
-        if not is_dir and os.path.isfile(abs_path):
-            os.remove(abs_path)
+        if is_dir or not os.path.lexists(abs_path):
+            continue
+        if _stat_key(abs_path) != before.get(abs_path):
+            kept.append(f"{abs_path} (changed while it was being archived)")
+            continue
+        try:
+            try:
+                os.remove(abs_path)
+            except PermissionError:
+                os.chmod(abs_path, 0o666)       # Windows refuses to delete read-only files
+                os.remove(abs_path)
+        except OSError as exc:
+            kept.append(f"{abs_path} ({exc.strerror or exc})")
     for abs_path, _arc, is_dir in sorted(sources, key=lambda s: -len(s[0])):
         if is_dir and os.path.isdir(abs_path):
             try:
                 os.rmdir(abs_path)
             except OSError:
                 pass
+    if kept:
+        more = f"\n... and {len(kept) - 20} more" if len(kept) > 20 else ""
+        reporter.message("The archive was created, but these files could not be deleted:\n" +
+                         "\n".join(kept[:20]) + more)
 
 
 def _refresh_recovery(path: str):
@@ -80,28 +105,40 @@ def create(dest: str, paths: list[str], opts: CreateOptions, reporter: Reporter 
     if opts.each_to_separate and sources is None and len(paths) > 1:
         outs = []
         ext = sfx_extension(sfx_target(dest, opts)) if opts.sfx else opts.format
+        used = {os.path.normcase(os.path.abspath(p)) for p in paths}    # never pack a file into itself
         for p in paths:
-            d = os.path.join(os.path.dirname(dest), strip_archive_ext(os.path.basename(p.rstrip("\\/")))
-                             + "." + ext) if os.path.isfile(p) else \
-                os.path.join(os.path.dirname(dest), os.path.basename(p.rstrip("\\/")) + "." + ext)
+            full = os.path.basename(p.rstrip("\\/"))
+            d = os.path.join(os.path.dirname(dest), (strip_archive_ext(full) if os.path.isfile(p) else full) + "." + ext)
+            if os.path.normcase(d) in used:       # report.doc + report.pdf: report.zip and report.pdf.zip
+                d = os.path.join(os.path.dirname(dest), full + "." + ext)
+            if os.path.normcase(d) in used:
+                d = unique_path(d)
+            used.add(os.path.normcase(d))
             sub = CreateOptions(**{**opts.__dict__, "each_to_separate": False})
             outs += create(d, [p], sub, reporter, ui)
         return outs
     if sources is None:
         sources = gather_sources(paths, opts.store_paths, opts.exclude, opts.include_empty_dirs)
     # never archive the archive itself
-    sources = [s for s in sources if os.path.abspath(s[0]) != dest]
+    sources = [s for s in sources if not same_path(s[0], dest)]
+    if paths and not sources:
+        raise ArchiveError("There are no files to add.")
     if opts.sfx:
         opts.sfx_target = sfx_target(dest, opts)
         opts.format = "zip" if opts.sfx_target == "windows" else "tar.gz"
         if opts.sfx_target == "linux" and opts.password:
             raise UnsupportedOperation("Linux self-extracting archives cannot be encrypted.")
+    before = {a: _stat_key(a) for a, _n, d in sources if not d} if opts.delete_after else {}
+    archived = sources
     if os.path.exists(dest) and not opts.sfx and not opts.volume_size:
-        update(dest, sources, opts, reporter, ui)
+        archived = update(dest, sources, opts, reporter, ui)
         outputs = [dest]
     else:
         outputs = _write_new(dest, sources, opts, reporter)
-    _post_process(outputs, sources, opts, reporter, ui)
+    _post_process(outputs, archived, before, opts, reporter, ui)
+    if opts.delete_after and len(archived) < len(sources):
+        reporter.message(f"{len(sources) - len(archived)} item(s) were not archived because of the update mode, "
+                         "so they were not deleted.")
     return outputs
 
 
@@ -175,7 +212,7 @@ def _write_new(dest, sources, opts: CreateOptions, reporter: Reporter) -> list[s
     return [dest]
 
 
-def _post_process(outputs, sources, opts: CreateOptions, reporter: Reporter, ui):
+def _post_process(outputs, archived, before, opts: CreateOptions, reporter: Reporter, ui):
     if opts.recovery_percent:
         for o in outputs:
             recovery.create_record(o, opts.recovery_percent, reporter)
@@ -189,7 +226,7 @@ def _post_process(outputs, sources, opts: CreateOptions, reporter: Reporter, ui)
         if errs:
             raise ArchiveError("Test after archiving failed; source files were kept.\n" + "\n".join(errs))
     if opts.delete_after:
-        _rm_sources(sources)
+        _rm_sources(archived, before, reporter)
 
 
 def _silent_remove(p):
@@ -201,31 +238,37 @@ def _silent_remove(p):
 
 # =========================================================================== update / modify
 def update(path: str, sources, opts: CreateOptions, reporter: Reporter | None = None,
-           ui: Interaction | None = None):
+           ui: Interaction | None = None) -> list:
+    """Returns the sources that are in the archive now (added, or already there unchanged)."""
     reporter = reporter or Reporter()
     h = open_archive(path, opts.password or None, ui)
     try:
         _check_writable(h)
         existing = {e.name: e for e in h.entries()}
-        add, src_names = [], set()
+        add, src_names, archived = [], set(), []
         for abs_path, arc, is_dir in sources:
             src_names.add(arc)
             ex = existing.get(arc)
             if is_dir:
                 if ex is None and opts.update_mode != "freshen":
                     add.append((abs_path, arc, True))
+                archived.append((abs_path, arc, True))      # only ever removed when it is empty
                 continue
-            newer = ex is None or ex.mtime is None or \
-                datetime.fromtimestamp(os.path.getmtime(abs_path)).timestamp() > ex.mtime.timestamp() + 2
+            age = None if ex is None or ex.mtime is None else \
+                datetime.fromtimestamp(os.path.getmtime(abs_path)).timestamp() - ex.mtime.timestamp()
+            newer = age is None or age > 2
             if opts.update_mode == "add" or (opts.update_mode in ("update", "sync") and newer) \
                     or (opts.update_mode == "freshen" and ex is not None and newer):
                 add.append((abs_path, arc, False))
+                archived.append((abs_path, arc, False))
+            elif ex is not None and age is not None and abs(age) <= 2 and ex.size == os.path.getsize(abs_path):
+                archived.append((abs_path, arc, False))
         remove = {arc for _a, arc, d in add if not d and arc in existing}
         if opts.update_mode == "sync":
             remove |= {n for n in existing if n not in src_names}
         if not add and not remove:
             reporter.message("Nothing to update.")
-            return
+            return archived
         password = h.password or opts.password or None
         _rebuild(h, remove=remove, renames={}, additions=add, opts=opts, password=password, reporter=reporter,
                  ui=ui)
@@ -236,6 +279,7 @@ def update(path: str, sources, opts: CreateOptions, reporter: Reporter | None = 
     if opts.lock and isinstance(h, ZipHandler):
         lock(path, ui=ui)
     _refresh_recovery(path)
+    return archived
 
 
 def _check_writable(h: Handler):
